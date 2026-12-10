@@ -12,7 +12,33 @@
 // 差别只在「消息怎么到那儿」。所以这里只做转发，不碰 cmd / vars / args。
 
 import { spawn } from 'node:child_process'
+import { createRequire } from 'node:module'
 import { createInterface } from 'node:readline'
+
+const require = createRequire(import.meta.url)
+
+/**
+ * 负责「这台机器该跑哪个 zero-memcp」的那个包装器。
+ *
+ * 和 `npx @open-mcp-ai/zero-memcp` 跑的是同一个文件：它解析平台、按需下载
+ * 对应该平台的二进制、校验 sha256，然后把 argv 交过去。装好之后就只是一个
+ * stat，启动离线且瞬时。
+ *
+ * 用 require.resolve 而不是 PATH 查找，理由有三条：
+ *   1. 不依赖用户把包装器装到 PATH 上——它是本插件的依赖，跟着装就行；
+ *   2. Windows 上 `npx` 是 .cmd，Node 不带 shell 就拒绝 spawn，而带 shell
+ *      又要多付 3.4 秒 npm 引导，第一字节输出之前就过去了；
+ *   3. 用当前进程的 node 跑它，于是一个 node 版本、一个缓存目录，
+ *      不会因为 PATH 上有两个包装器而分裂成两套版本。
+ */
+function wrapperPath() {
+  try {
+    return require.resolve('@open-mcp-ai/zero-memcp/bin/zero-memcp.js')
+  } catch {
+    // 没装依赖（开发时直接跑这个仓）——回退到 PATH，报错交给 spawn。
+    return null
+  }
+}
 
 const MEM_TOOL = 'mem'
 
@@ -80,7 +106,10 @@ function unwrapRPC(body) {
  * 乱序的 JSON-RPC 流没法和请求对上。
  */
 function stdioTransport(cfg, deps) {
-  const command = cfg.stdioCommand || 'zero-memcp'
+  // 两条路：写死了 stdioCommand 就用它（`use --bin` 的开发者构建、测试里的假服务）；
+  // 否则跑包装器，它会把「这台机器该跑哪个二进制」解决掉,包括第一次的下载。
+  const wrapper = cfg.stdioCommand ? null : wrapperPath()
+  const command = cfg.stdioCommand || (wrapper ? process.execPath : 'zero-memcp')
   // stdioArgs 是「完整参数」，这里不偷偷补 `daemon stdio`。
   //
   // 无条件拼上那两个词的后果：任何想用别的命令（自构建的二进制、
@@ -88,7 +117,8 @@ function stdioTransport(cfg, deps) {
   // `node fake.mjs` 会把 `daemon` 当成脚本路径，直接 MODULE_NOT_FOUND。
   //
   // 缺省值仍是最常用的那个，写在这里一次。
-  const args = cfg.stdioArgs?.length ? cfg.stdioArgs : ['daemon', 'stdio']
+  const tail = cfg.stdioArgs?.length ? cfg.stdioArgs : ['daemon', 'stdio']
+  const args = wrapper ? [wrapper, ...tail] : tail
   let child = null
   let pending = null
   let seq = 0
