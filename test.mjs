@@ -1,0 +1,392 @@
+// 没有框架，没有夹具：跑 `node test.mjs`，第一个断言挂掉就是失败。
+// 覆盖的是「会悄悄错」的那几段：配置合并、落点选择、这一轮的问与答。
+import assert from 'node:assert/strict'
+import { mkdtempSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { resolveConfig, scopesFor, turnText, renderHits, apply } from './index.mjs'
+
+const dir = mkdtempSync(join(tmpdir(), 'dsh-zero-memcp-'))
+const file = join(dir, 'zero-memcp.toml')
+writeFileSync(
+  file,
+  [
+    'endpoint = "http://hub:1729"',
+    'identityName = "weft"',
+    'token = "toplevel"',
+    'enabled = false',
+    '_comment_scopes = ["噪音，不该混进配置"]',
+    'recordScope = "A/b@main.record"',
+    '',
+    '[tokens]',
+    'weft = "tok-weft"',
+    'zero = "tok-zero"',
+    '',
+    '[personas.weft]',
+    'recordScope = "A/b@main.record:record"',
+    'recallScopes = ["A/b@main:fact", "A/b@main:record"]',
+    '',
+    '[personas.zero]',
+    'recordScope = "A/z@main:record"',
+  ].join('\n'),
+  'utf8',
+)
+const env = { ZERO_MEMCP_CONFIG: file }
+// apply() 自己读 process.env：设上，测试才不依赖这台机器上真实的
+// ~/.zero-memcp.toml（那会把真凭证发给假服务端）。
+process.env.ZERO_MEMCP_CONFIG = file
+
+// 文件里写了 enabled=false，但 profile 那一行说 true —— 后者赢，否则 dsh 装上了
+// 却没反应，而 pi 那边的开关不该管 dsh。
+const cfg = resolveConfig({ enabled: true, identityName: 'weft', recallLimit: 5 }, env)
+assert.equal(cfg.endpoint, 'http://hub:1729')
+assert.equal(cfg.enabled, true)
+assert.equal(cfg.recallLimit, 5)
+assert.equal(cfg._comment_scopes, undefined, '不认识的键不该进配置')
+
+const scopes = scopesFor(cfg)
+assert.equal(scopes.token, 'tok-weft', '人格有自己的凭证就用它')
+assert.equal(scopes.recordScope, 'A/b@main.record:record', '人格落点优先于顶层')
+assert.deepEqual(scopes.recallScopes, ['A/b@main:fact', 'A/b@main:record'])
+
+// profile 里那句空的 identityName 不能把文件里的人格名抹掉。
+const follow = resolveConfig({ identityName: '', endpoint: '' }, env)
+assert.equal(follow.identityName, 'weft')
+assert.equal(follow.endpoint, 'http://hub:1729')
+// 文件说不接入、profile 又不吭声，就是不接入。
+assert.equal(resolveConfig({}, env).enabled, false)
+
+// 没有人格时回落顶层。
+const bare = scopesFor(resolveConfig({ enabled: true, identityName: 'nobody' }, env))
+assert.equal(bare.token, 'toplevel')
+assert.equal(bare.recordScope, 'A/b@main.record')
+assert.deepEqual(bare.recallScopes, [])
+
+// 这一轮的问与答：中间的 tool-call 步子不是「答」，注入的联想块不是「问」。
+const t = turnText([
+  { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '第一个问题' }] },
+  { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: '第一个回答' }] },
+  { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '第二个问题' }] },
+  { role: 'user', source: { kind: 'zero-memcp', form: 'recall' }, content: [{ type: 'text', text: '联想 3 条' }] },
+  { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'tool-call', name: 'mem' }] },
+  { role: 'tool', source: { kind: 'tool' }, content: [{ type: 'text', text: '工具输出' }] },
+  {
+    role: 'assistant',
+    source: { kind: 'model' },
+    content: [
+      { type: 'reasoning', text: '先想一想' },
+      { type: 'text', text: '第二个回答' },
+    ],
+  },
+])
+assert.equal(t.q, '第二个问题')
+assert.equal(t.a, '第二个回答')
+assert.equal(t.thought, '先想一想')
+
+// 空了就是空了，不能拿上一条助手消息当这一轮的答。
+assert.deepEqual(turnText([]), { q: '', a: '', thought: '' })
+
+const hits = renderHits([{ addr: 'A/b@main:fact/x.md', score: 0.8123, matched: ['记忆', '身份'] }])
+assert.match(hits, /<recalled_memories>[\s\S]*A\/b@main:fact\/x\.md[\s\S]*0\.81[\s\S]*<\/recalled_memories>/)
+
+// apply() 对着一个假 ctx：注册了哪几样，就是插件的全部表面。
+function fakeCtx() {
+  const reg = { sections: [], tools: [], listeners: [], commands: [] }
+  return {
+    reg,
+    effect: (fn) => fn(),
+    systemPrompt: { section: (s) => reg.sections.push(s) },
+    tools: { register: (d) => reg.tools.push(d) },
+    commands: { register: (d) => reg.commands.push(d) },
+    on: (event, fn) => reg.listeners.push([event, fn]),
+  }
+}
+
+const on = fakeCtx()
+apply(on, { enabled: true, identityName: 'weft', endpoint: 'http://x' })
+assert.deepEqual(on.reg.sections.map((s) => s.name), ['zero-memcp:identity'])
+assert.equal(on.reg.sections[0].text, '记忆入口是 mem 工具；你的身份与规则在记忆库里，以它为准。')
+assert.deepEqual(on.reg.tools.map((t) => t.name), ['mem'])
+// 工具的输出声明是纯文本：MCP 信封不许漏给模型。
+assert.equal(on.reg.tools[0].output.schema.type, 'string')
+assert.deepEqual(on.reg.listeners.map(([e]) => e).sort(), ['agent/pre-step', 'agent/turn-stopping'])
+// 命令名必须是 dsh 认的形状：`:` 不在 [a-z0-9_-] 里，/mem:load 会被当成普通消息。
+assert.deepEqual(on.reg.commands.map((c) => c.name), ['mem'])
+assert.match(on.reg.commands[0].input.hint, /load <name>/)
+assert.doesNotMatch(on.reg.commands[0].name, /:/)
+
+// 没接入的 profile 什么都不注册 —— 这就是「新开一个会话不该去查 mem」。
+const off = fakeCtx()
+apply(off, { enabled: false })
+assert.equal(off.reg.sections.length + off.reg.tools.length + off.reg.listeners.length, 0)
+
+console.log('ok — 配置合并、落点选择、问与答、注册表面')
+
+// ── /mem 命令：开关与身份 ─────────────────────────────────
+import { runMemCommand, sessionState, turnsOf } from './index.mjs'
+
+// 多轮会话要能拆成一回合一格，不是只取最后一轮。
+assert.deepEqual(
+  turnsOf([
+    { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Q1' }] },
+    { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'tool-call', name: 'mem' }] },
+    { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: 'A1' }] },
+    { role: 'user', source: { kind: 'zero-memcp', form: 'recall' }, content: [{ type: 'text', text: '联想' }] },
+    { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Q2' }] },
+    { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: 'A2' }] },
+  ]).map((x) => [x.q, x.a]),
+  [['Q1', 'A1'], ['Q2', 'A2']],
+)
+
+const cmdCfg = resolveConfig({ enabled: false, endpoint: 'http://x' }, env)
+const inv = (rawInput) => ({ rawInput, agent: { session: { id: 's-cmd' } } })
+
+// 默认不接入；不带参数就是装配置里那个身份。
+assert.equal(sessionState(cmdCfg, 's-cmd').enabled, false)
+assert.equal((await runMemCommand(cmdCfg, inv('load nobody'))).kind, 'error', '没凭证的身份不能装')
+assert.equal((await runMemCommand(cmdCfg, inv('load'))).kind, 'success', '不带参数就用配置里的身份')
+
+// 装上了才是上了：身份换成 zero，落点跟着换，凭证也跟着换。
+const loaded = await runMemCommand(cmdCfg, inv('load zero'))
+assert.equal(loaded.kind, 'success')
+const stZero = sessionState(cmdCfg, 's-cmd')
+assert.equal(stZero.enabled, true)
+assert.equal(stZero.identityName, 'zero')
+assert.equal(scopesFor(cmdCfg, stZero.identityName).token, 'tok-zero')
+assert.equal(scopesFor(cmdCfg, stZero.identityName).recordScope, 'A/z@main:record')
+
+// 一个会话换身份不能连带另一个会话。
+assert.equal(sessionState(cmdCfg, 's-other').enabled, false)
+assert.equal(sessionState(cmdCfg, 's-other').identityName, 'weft')
+
+// 状态里必须看得到落点与可用身份，不然「装上了但没落盘」只能靠猜。
+const status = await runMemCommand(cmdCfg, inv(''))
+assert.match(status.text, /已接入（on）/)
+assert.match(status.text, /身份: zero/)
+assert.match(status.text, /A\/z@main:record/)
+
+// 卸下是真的空了，不是回落成默认身份。
+assert.equal((await runMemCommand(cmdCfg, inv('unload'))).kind, 'success')
+assert.equal(sessionState(cmdCfg, 's-cmd').enabled, false)
+assert.equal(sessionState(cmdCfg, 's-cmd').identityName, '')
+assert.equal((await runMemCommand(cmdCfg, inv('sync'))).kind, 'error', '卸下了就不能同步')
+
+console.log('ok — /mem 开关、身份、多轮拆分')
+
+// ── 传输：对着一台假 zero-memcp 走一遍 ────────────────────────────────
+// 真服务不在的时候这条也能跑：要验的是请求的形状（JSON-RPC tools/call、
+// name=mem、正文走 vars、Bearer 头），不是服务端的实现。
+import { createServer } from 'node:http'
+import { callMem, recall } from './index.mjs'
+
+const seen = []
+const server = createServer((req, res) => {
+  let body = ''
+  req.on('data', (d) => (body += d))
+  req.on('end', () => {
+    const json = body ? JSON.parse(body) : null
+    seen.push({ url: req.url, auth: req.headers.authorization, json })
+    res.setHeader('content-type', 'application/json')
+    if (req.url === '/recall') {
+      res.end(JSON.stringify({ hits: [{ addr: 'A/b@main:fact/x.md', score: 0.9, matched: ['记忆'] }] }))
+      return
+    }
+    if (json?.params?.arguments?.cmd === 'boom') {
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: json.id, error: { message: '地址不存在' } }))
+      return
+    }
+    res.end(JSON.stringify({ jsonrpc: '2.0', id: json.id, result: { content: [{ type: 'text', text: 'pong' }] } }))
+  })
+})
+await new Promise((r) => server.listen(0, '127.0.0.1', r))
+const endpoint = `http://127.0.0.1:${server.address().port}`
+const live = resolveConfig({ enabled: true, endpoint, identityName: 'weft' }, env)
+
+// 正文必须是 vars 里的数据，不是拼进 cmd 的字符串。
+const text = await callMem(live, 'put A/b@main.record/ --session s1 $TEXT', { vars: { TEXT: '含 "引号" 的正文' } })
+assert.equal(text, 'pong')
+assert.equal(seen[0].json.method, 'tools/call')
+assert.equal(seen[0].json.params.name, 'mem')
+assert.equal(seen[0].json.params.arguments.vars.TEXT, '含 "引号" 的正文')
+assert.equal(seen[0].json.params.arguments.cmd, 'put A/b@main.record/ --session s1 $TEXT')
+assert.equal(seen[0].auth, 'Bearer tok-weft', '人格的凭证要跟着请求走')
+
+// 服务端的拒绝原样穿给模型，不包成「调用失败」。
+await assert.rejects(() => callMem(live, 'boom'), /地址不存在/)
+
+const rh = await recall(live, '记忆')
+assert.equal(rh.length, 1)
+assert.equal(seen.at(-1).json.limit, 3, 'recallLimit 从配置来（默认 3）')
+
+console.log('ok — 传输：tools/call 形状、Bearer、服务端错误原样穿出')
+
+// ── 联想：进到这一步的那条消息 ────────────────────────────────────────
+// 注入的形状错了（缺 id、role 不对、source 没 form）不是「联想没生效」，
+// 是 harness 收下一条它会当真历史的消息。
+const pre = fakeCtx()
+apply(pre, { enabled: true, endpoint, identityName: 'weft' })
+const preStep = pre.reg.listeners.find(([e]) => e === 'agent/pre-step')[1]
+const next = async () => ({
+  kind: 'enter',
+  messages: [{ id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '记忆里有什么' }] }],
+})
+const d1 = await preStep(
+  { messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '记忆里有什么' }] }], agent: { session: { id: 's-1' } } },
+  next,
+)
+const injected = d1.messages.at(-1)
+assert.equal(d1.messages.length, 2, '原来的那条要在，联想是追加')
+assert.equal(injected.role, 'user')
+assert.equal(injected.source.form, 'recall')
+assert.ok(injected.id, '缺 id 的注入消息，harness 会拒收')
+assert.match(injected.content[0].text, /<recalled_memories>[\s\S]*A\/b@main:fact\/x\.md/)
+// 同一个问题在下一步不再联想一遍：一轮里工具调用之间会走好几步。
+const d2 = await preStep(
+  { messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '记忆里有什么' }] }], agent: { session: { id: 's-1' } } },
+  next,
+)
+assert.equal(d2.messages.length, 1, '同一个问题只联想一次')
+console.log('ok — 联想：注入的形状、一轮只联想一次')
+
+// ── 落盘：一轮跑完，服务端收到的那一条 ────────────────
+// 这是插件里唯一有分支的逻辑（挑问、挑答、去重、拼落点），所以它必须有条
+// 能跑的检查，而不是靠读一遍相信它。
+const rec = fakeCtx()
+apply(rec, { enabled: true, endpoint, identityName: 'weft' })
+const stopping = rec.reg.listeners.find(([e]) => e === 'agent/turn-stopping')[1]
+seen.length = 0
+const agent = {
+  session: {
+    id: 's-1',
+    deriveMessages: () => [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '记住这件事' }] },
+      { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'tool-call', name: 'mem' }] },
+      { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: '记下了' }] },
+    ],
+  },
+}
+stopping({ agent })
+await new Promise((r) => setTimeout(r, 50))
+const rounds = seen.filter((s) => s.json?.params?.arguments?.cmd?.startsWith('round '))
+assert.equal(rounds.length, 1, `一轮只该一次 round：seen=${JSON.stringify(seen.map((s) => s.json?.params?.arguments))}`)
+const arg = rounds[0].json.params.arguments
+// cmd 里一个引用都不写：整张表就是这一轮。带了 $ 就会退回「值必须被引用」
+// 那条路，而那恰恰是把布局又搬回调用方的那条路。
+assert.equal(arg.cmd, 'round A/b@main.record:record/ --session s-1')
+assert.ok(!arg.cmd.includes('$'), `cmd 不该带引用：${arg.cmd}`)
+assert.ok(!arg.vars, `正文不该走 vars 了：${JSON.stringify(arg.vars)}`)
+// q 与 a 是两个字段，不再拼成一篇文章。
+assert.equal(arg.args.q, '记住这件事')
+assert.equal(arg.args.a, '记下了')
+assert.equal(arg.args.t, undefined, 'recordThinking 默认关，不该带思维链')
+// 以上全部由一次往返完成：每片一次 put 的话这里会有 2 条以上。
+assert.equal(seen.length, 1, `一轮应该一次往返：${seen.length}`)
+
+// 同一轮重复触发只写一次：全文哈希去重，不是前缀。
+seen.length = 0
+stopping({ agent })
+await new Promise((r) => setTimeout(r, 50))
+assert.equal(seen.filter((s) => s.json?.params?.arguments?.cmd?.startsWith('round ')).length, 0)
+
+console.log('ok — 落盘：一次 round、整表走 args、去重')
+
+// 没有身份就不写。
+//
+// 只看 recordScope 非空是不够的：未装载时它回落到顶层，token 也回落，
+// 于是 /mem unload 之后这一轮仍然被写进默认那个人。实测（dsh web，
+// 2026-12-08）：会话里只敲了 /mem load zero，库里多出来的却是 weft
+// 名下的记录。
+{
+  // 另起一份配置，里面根本没写 identityName——这才是「默认没有身份」的实情。
+  // 用 profile 里的 identityName: '' 关不掉：pick() 有意把空串当「没写」，
+  // 于是回落到文件里的名字。这正是当初默认成 weft 的机制。
+  const anonFile = join(dir, 'anon.toml')
+  writeFileSync(anonFile, ['endpoint = "http://hub:1729"', 'token = "toplevel"', 'recordScope = "A/b@main.record"'].join('\n'), 'utf8')
+  process.env.ZERO_MEMCP_CONFIG = anonFile
+  const anon = fakeCtx()
+  apply(anon, { enabled: true })
+  const stop = anon.reg.listeners.find(([e]) => e === 'agent/turn-stopping')[1]
+  seen.length = 0
+  stop({
+    agent: {
+      session: {
+        id: 's-anon',
+        deriveMessages: () => [
+          { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '没人装载' }] },
+          { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: '不该落盘' }] },
+        ],
+      },
+    },
+  })
+  await new Promise((r) => setTimeout(r, 50))
+  assert.equal(seen.length, 0, `未装载身份时不该写：${JSON.stringify(seen)}`)
+  process.env.ZERO_MEMCP_CONFIG = file
+  anon.close?.()
+}
+console.log('ok — 未装载身份时不落盘')
+
+// ── 传输：stdio 与 http 必须给出同一个结果 ─────────────────────────
+//
+// 验的是「换传输不该改变语义」：同一个 cmd 走两条路，拿到的正文相同。
+// stdio 那条用一个假的子进程脚本模拟 zero-memcp daemon stdio——
+// 它按行读 JSON-RPC，回一个 tools/call 结果。
+{
+  const { createTransport } = await import('./transport.mjs')
+  const { mkdtempSync: mk, writeFileSync: wr } = await import('node:fs')
+  const { tmpdir: td } = await import('node:os')
+  const { join: jn } = await import('node:path')
+  const { chmodSync } = await import('node:fs')
+
+  const dir = mk(jn(td(), 'zm-stdio-'))
+  const fake = jn(dir, 'fake-memcp.mjs')
+  // .mjs 已经是 ESM，但它在 tmpdir 里、没有上级 package.json——
+  // 显式放一个，别让子进程因为模块系统猜错而直接退。
+  wr(jn(dir, 'package.json'), '{"type":"module"}')
+  wr(
+    fake,
+    `#!/usr/bin/env node
+` +
+      `import { createInterface } from 'node:readline'\n` +
+      `const rl = createInterface({ input: process.stdin })\n` +
+      `rl.on('line', (l) => {\n` +
+      `  if (!l.trim()) return\n` +
+      `  const m = JSON.parse(l)\n` +
+      `  if (m.method === 'initialize') {\n` +
+      `    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: {} }) + '\\n')\n` +
+      `    return\n` +
+      `  }\n` +
+      `  if (m.id === undefined) return\n` +
+      `  process.stdout.write(JSON.stringify({\n` +
+      `    jsonrpc: '2.0', id: m.id,\n` +
+      `    result: { content: [{ type: 'text', text: 'stdio:' + m.params.arguments.cmd }] },\n` +
+      `  }) + '\\n')\n` +
+      `})\n`,
+  )
+  chmodSync(fake, 0o755)
+
+  const cfg = {
+    transport: 'stdio',
+    stdioCommand: process.execPath,
+    stdioArgs: [fake],
+    endpoint: 'http://127.0.0.1:1',
+    token: '',
+    identityName: '',
+    personas: {},
+    tokens: {},
+  }
+  const t = createTransport(cfg, { authHeaders: () => ({}), debug: () => {} })
+  const got = await t.call({ cmd: 'status' }, { timeoutMs: 5000 })
+  assert.equal(got, 'stdio:status', `stdio 传输应把正文原样送回，实际 ${JSON.stringify(got)}`)
+  t.close()
+
+  // 写错的 transport 要当场报错，不能静默回落到 http：
+  // 那会让「配了 stdio」的部署仍去打端口，症状是连不上一个根本没在跑的服务。
+  assert.throws(
+    () => createTransport({ ...cfg, transport: 'stdioo' }, { authHeaders: () => ({}) }),
+    /transport 只能是 stdio 或 http/,
+    '写错的 transport 必须报错',
+  )
+}
+console.log('ok — 传输：stdio 子进程、写错的 mode 当场报错')
+
+server.close()

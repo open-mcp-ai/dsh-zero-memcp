@@ -1,0 +1,132 @@
+# dsh-zero-memcp
+
+[zero-memcp](https://github.com/open-mcp-ai/zero-memcp) 的记忆，接进
+[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)。
+
+pi 侧那个扩展有 5,600 行，因为它要**替宿主做宿主没做的事**：改写一条 system 消息、
+往 context 数组里追加、从事件流里重建这一轮、拿 socket 换唤醒。dsh 有接缝，
+所以这边是五件事、五次注册、一个文件。
+
+## 五件事
+
+| 接缝 | 时机 | 做什么 | 失败怎么办 |
+| :-- | :-- | :-- | :-- |
+| `ctx.systemPrompt.section` | 每次组装系统提示 | 身份块进提示词（order −900，在 harness 身份之后、部署人格之前） | 不涉及网络，不会失败 |
+| `ctx.tools.register` | 插件挂载时 | 注册唯一的工具 `mem`（DSL 一行 = `cmd`，正文走 `vars`/`args`） | 调用时报错，原样穿给模型 |
+| `ctx.commands.register` | 插件挂载时 | 注册斜杠命令 `/mem`（状态 / `load <name>` / `unload` / `sync`） | 不涉及网络，不会失败 |
+| `agent/pre-step` | 每一步模型请求前 | 拿这一步的问题做一次联想，命中就把地址追加成一条 `form: 'recall'` 的用户消息 | 静默——少一次联想不阻断会话 |
+| `agent/turn-stopping` | 一轮自然停下时 | 这一轮的问与答用一次 `round` 写进记录层（`recordThinking: true` 时连同推理链一起，各占一片） | 写失败只进调试日志，不打扰这一轮 |
+
+用户取消的轮次不会经过 `turn-stopping`——这正是 pi 侧那段 `abortedTurn` 想
+表达的东西，在 dsh 里由 harness 给出。
+
+## `/mem`：装载是会话级的
+
+```
+/mem                 状态：已接入 / 未接入、当前身份、落盘目标、可用身份
+/mem load [<name>]   装载身份（不带参数就用配置里那个），接入 + 自动记录
+/mem unload          卸下：不联想、不记录
+/mem sync            把本会话已有的问答补写进去（已写过的按全文哈希跳过）
+```
+
+名字是 `mem` 加子命令，不是 pi 侧的 `/mem:load`：dsh 的命令名只允许
+`[a-z0-9_-]`，冒号不在里面，带冒号的名字连解析都过不了，会被当成一句
+普通消息发给模型。形状对齐已有的 `/goal clear`。
+
+开关按**会话**存，不放在全局字段：一个进程里同时开着几个会话，全局字段会
+让后装载的那个途改前一个的身份。没有登记过的会话回落 config，所以 config 的
+`enabled` 管的是「新会话默认开不开」，命令管的是「这个会话现在开不开」。
+
+`unload` 把身份置成空串而不是删键——删了就回落成默认身份，卸下成了空话。
+
+## 安装
+
+```bash
+dsh plugin --profile web add dsh-zero-memcp
+```
+
+profile 的 `cordis.patch.yml` 里加一行（`dsh plugin add` 装的是包，挂载要这一行）：
+
+```yaml
+- insert:
+    - id: zero-memcp
+      name: dsh-zero-memcp
+      config:
+        enabled: true
+        identityName: weft
+```
+
+**配置读的是 pi 侧同一个文件** `~/.zero-memcp.toml`：一台机器一份凭证、一份落点，
+两个运行时，不复制一遍。上面 `config` 里写了的键覆盖它——dsh 的开关不该去动 pi 的文件。
+
+| 键 | 默认 | 含义 |
+| :-- | :-- | :-- |
+| `enabled` | `true` | `false` = 这个 profile 不接记忆库，五件事一件都不注册 |
+| `identityName` | `''` | 人格名，去 `[personas.*]` 找落点、`[tokens]` 找凭证 |
+| `transport` | `http` | `stdio` = 拉一个 `zero-memcp daemon stdio` 子进程；`http` = 打 `endpoint` |
+| `stdioCommand` / `stdioArgs` | `zero-memcp` / `[]` | `stdio` 模式拉什么；参数空 = 默认 `daemon stdio` |
+| `endpoint` | `http://127.0.0.1:1729` | 服务地址（`http` 模式） |
+| `recall` / `recallLimit` / `recallTimeoutMs` | `true` / `3` / `300` | 每轮一次联想 |
+| `recordThinking` | `false` | 推理链也写一条（dsh 的 assistant 消息里有 `reasoning` 块） |
+| `sessionTree` | `''` | 已废弃：日期与槽由服务端分，插件不再拼落点子树 |
+
+### 两种传输
+
+```yaml
+# 手机 agent / 一次性容器：不占端口，不用管凭证
+config:
+  transport: stdio
+
+# 服务在另一台机器：没有子进程可拉，只有 URL
+config:
+  transport: http
+  endpoint: http://127.0.0.1:1729
+```
+
+`stdio` 模式下拉起的是 `zero-memcp daemon stdio`：它**先确保实例在跑**，
+再把 stdin/stdout 桥到本地 HTTP 端点。所以宿主不需要探活、不需要知道端口、
+也不需要自己持有 token（子进程与宿主同一用户）。
+
+两种模式之后语义完全一样——同一个 MCP 端点、同一个 `tools/call` 形状。
+区别只在消息怎么到那儿。一处例外：`http` 模式下联想走 `/recall` 端点，
+`stdio` 模式下没有那个端点，改用 `mem recall` 动词再把输出解析回同一形状。
+
+> `transport` 写错会当场报错，不会静默回落到 `http`——回落会让「配了 stdio」
+> 的部署仍去打一个根本没在跑的端口，症状是连不上服务。
+
+## 落点：一轮一个目录，时间由服务端分桶
+
+```
+BlackEggAI/weft@main.record:record/2026-12-05/072/120821.994600-3060/
+    q.md        这一轮的问
+    a.md        这一轮的答
+    t/000.md    思维链第 0 片（有多片就 001…002…）
+    q.md.meta   出处（source / session / endpoint / at），不进索引
+└────── 凭证的落点（人格）─────┘└ 日期 ┘└槽┘└── 轮次 id ──┘
+```
+
+**正文裸存**：一个字节的元数据都不写进正文。出处靠侧挂的
+`.meta`，时间靠路径。这是为了让 **git 的 blob 名（sha1）自然去重**：
+同一段内容在不同会话里重现就是同一个 blob，而不是两份。
+一旦把 session / at 写进正文，它们就变成两个不同的 blob——去重当场失效。
+
+为什么一轮一次写：服务端的 `round` 动词收一整轮，时刻只取一次。
+早先是分开的几次 `put`，共用同一个 `--at`——否则各自取时间，一轮被
+拆成几轮，召回命中一片思维链时就找不到它的问答了。
+
+现在插件连 `--at` 都不给了：cmd 里一个引用都不写，整张表就是这一轮。
+
+```jsonc
+// 一次往返
+{"cmd": "round <recordScope>/ --session <id>",
+ "args": {"q": "问题", "a": "回答", "t": ["推理第 0 片", "第 1 片"]}}
+```
+
+片名（`q.md` / `a.md` / `t/NNN.md`）、日期、槽、轮次 id 全部由服务端定
+——插件拼它们就是一个迟早会漂的副本，这句原本写在 `roundPieces` 的
+注释里，现在由代码本身兑现。
+
+服务端是两阶段的（全量校验通过才落盘），所以不存在「写了 3 片中的
+2 片」——那种状态比什么都没写更危险，因为它看起来是成功的。
+
+调试：`DSH_ZERO_MEMCP_DEBUG=/tmp/zm.log`，写挂载、联想命中、落盘失败。

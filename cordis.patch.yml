@@ -1,0 +1,41 @@
+# dsh-zero-memcp as a profile layer.
+#
+#   dsh plugin --profile web add dsh-zero-memcp
+#
+# 这一行就是插件的全部配置。凭证和人格不在这里，在 ~/.zero-memcp.toml
+# （pi 侧那个文件），这台机器一份；下面写了的键覆盖它。
+#
+# 默认什么都不用写：enabled 和 identityName 从 ~/.zero-memcp.toml 来，和 pi 同一个
+# 开关。这台机器上 pi 不接记忆库，dsh 就不接——两个运行时不该各有一套「我是谁」。
+#
+#   enabled       false = 这个 profile 不接记忆库：身份、工具、联想、落盘都不注册。
+#   identityName  人格名，去 ~/.zero-memcp.toml 的 [personas.*] / [tokens] 里找落点与凭证。
+#                 留空 = 跟随文件。
+#   transport     stdio 或 http。见下。
+#   endpoint      http 模式的服务地址。默认 http://127.0.0.1:1729。
+#   recall        每轮一次的语义联想。false 就只剩工具和落盘。
+#   recordThinking 推理链也写一份（默认关；dsh 的 assistant 消息里有 reasoning 块）。
+#
+# TRANSPORT
+#
+#   mode: stdio   dsh 拉一个 `zero-memcp daemon stdio` 子进程，用管道说话。
+#                 不占端口、不用管凭证（子进程与宿主同一用户）、headless 也能用，
+#                 而「服务在不在」由子进程自己保证——它会先确保实例在跑再桥接。
+#                 手机 agent 与一次性容器装这个模式。
+#
+#   mode: http    打 endpoint。服务在另一台机器上时只有这一条路。
+#
+#   缺省是 http：那是既有部署的形状，换默认值会让已经在跑的 profile 突然起子进程。
+#
+#     config:
+#       transport: stdio
+#       stdioCommand: zero-memcp            # 可执行文件名或绝对路径
+#       stdioArgs: []                       # 空 = 用默认的 `daemon stdio`
+#
+#     config:
+#       transport: http
+#       endpoint: http://127.0.0.1:1729
+- insert:
+    - id: zero-memcp
+      name: dsh-zero-memcp
+      config: {}

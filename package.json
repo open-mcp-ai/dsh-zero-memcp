@@ -1,0 +1,45 @@
+{
+  "name": "dsh-zero-memcp",
+  "version": "0.1.0",
+  "description": "DeepSeek Harness plugin: zero-memcp identity, recall, and turn recording, plus one mem tool.",
+  "license": "MIT",
+  "type": "module",
+  "main": "index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./transport": "./transport.mjs",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.mjs",
+    "transport.mjs",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "dependencies": {
+    "smol-toml": "^1.9.1"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node test.mjs"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "zero-memcp",
+    "memory"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/open-mcp-ai/dsh-zero-memcp.git"
+  }
+}
