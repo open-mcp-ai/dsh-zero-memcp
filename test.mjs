@@ -128,6 +128,53 @@ assert.equal(off.reg.sections.length + off.reg.tools.length + off.reg.listeners.
 
 console.log('ok — 配置合并、落点选择、问与答、注册表面')
 
+// ── 三组范围：可读 / 可写 / 自动落盘 ─────────────────────────
+// 用户点名要看见这三组，而它们来自**两个**来源（凭证挂载表 + personas
+// 配置），所以能不一致。不一致的症状是「配置写着落盘到 X，实际每次都
+// 403」——而写入错误被吞掉，用户看到的是「记忆莫名其妙不存了」。
+import { credentialInfo, rangeReport, renderRanges } from './index.mjs'
+
+// 一张真形状的票：payload 是明文 base64url，服务端验签，客户端只解码。
+const b64u = (o) => Buffer.from(JSON.stringify(o)).toString('base64url')
+const fakeJwt = [
+  b64u({ alg: 'HS256', typ: 'JWT' }),
+  b64u({
+    sub: 'zero',
+    cap: 'rwx',
+    mount: [
+      { project: 'A/z', branch: 'main', cap: 'rwx' },
+      { project: 'A/z', branch: 'main.chat', cap: 'rwx' },
+      { project: 'A/z', branch: 'main.record', cap: 'rx' },
+    ],
+  }),
+  'sig',
+].join('.')
+
+const rr = rangeReport(
+  { enabled: true, token: fakeJwt, recordScope: 'A/z@main.chat:record' },
+  '',
+)
+const rows = Object.fromEntries(rr.rows.map((r) => [r.tree, r]))
+assert.equal(rows['A/z@main'].read, true, 'main 必须显示为可读')
+assert.equal(rows['A/z@main'].write, true)
+assert.equal(rows['A/z@main.chat'].record, true, '落点那棵树要标出来')
+assert.equal(rows['A/z@main.record'].write, false, 'rx 就是不能写')
+assert.equal(rr.recordWritable, true)
+const txt = renderRanges(rr)
+assert.match(txt, /A\/z@main\s+✓\s+✓/, 'main 那一行要同时有读和写')
+assert.match(txt, /A\/z@main\.record\s+✓\s+·/, 'rx 那一行写列必须是 ·')
+assert.match(txt, /自动落盘[\s\S]*A\/z@main\.chat:record/)
+
+// 落点写在一棵不可写的树上 —— 必须当场告警，而不是等写入被拒。
+const bad = rangeReport(
+  { enabled: true, token: fakeJwt, recordScope: 'A/z@main.record:record' },
+  '',
+)
+assert.equal(bad.recordWritable, false)
+assert.match(renderRanges(bad), /⚠ 落点 A\/z@main\.record:record 不在可写的树上/)
+
+assert.equal(credentialInfo('not-a-jwt'), null)
+
 // ── /mem 命令：开关与身份 ─────────────────────────────────
 import { runMemCommand, sessionState, turnsOf } from './index.mjs'
 

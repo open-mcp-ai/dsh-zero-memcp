@@ -182,6 +182,137 @@ export function scopesFor(cfg, name) {
   }
 }
 
+/**
+ * 从 JWT 里解出这张凭证自述的挂载表。
+ *
+ * 为什么在客户端解而不是问服务端：payload 本来就是明文（base64url），
+ * 签名只保证它没被改过，不保证它保密。它是「这张票能碰哪些树」的自我
+ * 描述，让用户看见它不需要一次网络往返——而**看得见**很重要：
+ * 一个说不清自己权限的系统，用户只会一直用最宽的那个。
+ *
+ * 只解码不验签是安全的：这里不做任何授权判断，真正的判据永远在服务端。
+ * 伪造的 payload 只会让它自己看到一份假描述。
+ */
+export function credentialInfo(token) {
+  if (!token || typeof token !== 'string') return null
+  const parts = token.split('.')
+  if (parts.length !== 3) return null
+  try {
+    let p = parts[1].replace(/-/g, '+').replace(/_/g, '/')
+    while (p.length % 4) p += '='
+    const payload = JSON.parse(Buffer.from(p, 'base64').toString('utf8'))
+    return {
+      subject: payload.sub || '',
+      name: payload.name || '',
+      cap: payload.cap || '',
+      mount: Array.isArray(payload.mount) ? payload.mount : [],
+      exp: typeof payload.exp === 'number' ? payload.exp : 0,
+    }
+  } catch {
+    return null
+  }
+}
+
+/** `project@branch` —— 挂载表与落点都用这个形状比较，别的地方不该再拼一次。 */
+export function treeOf(project, branch) {
+  return `${project || ''}@${branch || ''}`
+}
+
+/**
+ * 把落点拆成「哪棵树」+「树里的哪个目录」。
+ *
+ *   BlackEggAI/zero@main.chat:record → { tree: 'BlackEggAI/zero@main.chat', path: 'record' }
+ *   BlackEggAI/zero@main             → { tree: 'BlackEggAI/zero@main',      path: '' }
+ */
+export function splitScope(scope) {
+  const s = String(scope || '')
+  const at = s.indexOf('@')
+  if (at < 0) return { tree: s, path: '' }
+  const sep = s.indexOf(':', at)
+  if (sep < 0) return { tree: s, path: '' }
+  return { tree: s.slice(0, sep), path: s.slice(sep + 1) }
+}
+
+/**
+ * 三组范围：可读 / 可写 / 自动落盘。
+ *
+ * 这三件事**彼此正交**，用户点名的准则：
+ *
+ *   可读      凭证挂载表里带 r 的树 —— 检索与 read 的边界
+ *   可写      挂载表里带 w 的树     —— put / write 的边界
+ *   自动落盘  配置里的 recordScope  —— 一轮问答结束自动写进哪个目录
+ *
+ * 为什么必须分开显示：它们由**两个不同来源**决定（挂载表来自凭证，
+ * 落点来自 personas 配置），所以能不一致。不一致的症状是
+ * 「配置写着落盘到 X，实际每次写入都 403」——而写入的错误被吞掉，
+ * 用户看到的是「记忆莫名其妙不存了」。
+ *
+ * 所以这里既显示两组，也显示它们是否对得上。
+ */
+export function rangeReport(cfg, name) {
+  const sc = scopesFor(cfg, name)
+  const info = credentialInfo(sc.token)
+  const mounts = info
+    ? info.mount.map((m) => ({
+        tree: treeOf(m.project, m.branch),
+        cap: String(m.cap || info.cap || ''),
+      }))
+    : []
+  const record = splitScope(sc.recordScope)
+  const thought = splitScope(sc.thoughtScope)
+  const rows = mounts.map((m) => ({
+    tree: m.tree,
+    read: m.cap.includes('r'),
+    write: m.cap.includes('w'),
+    record: !!record.tree && m.tree === record.tree,
+    thought: !!thought.tree && m.tree === thought.tree,
+  }))
+  return {
+    // 没有凭证 = 服务端没开鉴权，什么都读得到。不臆断成「全否」。
+    open: !info,
+    credential: info,
+    rows,
+    recordScope: sc.recordScope,
+    thoughtScope: sc.thoughtScope,
+    // 落点必须落在一棵可写的树上，否则每一次写入都是 403。
+    recordWritable: !record.tree || rows.some((r) => r.tree === record.tree && r.write),
+    thoughtWritable: !thought.tree || rows.some((r) => r.tree === thought.tree && r.write),
+  }
+}
+
+/**
+ * 把三组范围排成一张表：一棵树一行，三个勾。
+ *
+ * 为什么不是三个列表：可读与可写几乎总是重叠（rwx），列两遍是同一份
+ * 内容看两次，而人真正要回答的问题是「这一棵树我能干什么」——那是**行**。
+ */
+export function renderRanges(rr) {
+  const lines = []
+  // 可读/可写来自凭证的挂载表，自动落盘来自 personas 配置——两个来源，
+  // 所以凭证读不出来时，落点仍然要说（而且这时最需要说：没有挂载表
+  // 就等于不知道服务端会不会拒写）。
+  if (rr.open) {
+    lines.push('可读/可写: 凭证不是可解析的 JWT（或为空），看不出服务端会放行哪些树。')
+  } else if (!rr.rows.length) {
+    lines.push('可读/可写: 凭证里没有挂载表（旧票？），需要重新签发。')
+  } else {
+    const w = Math.max(...rr.rows.map((r) => r.tree.length), 4)
+    const mark = (b) => (b ? '✓' : '·')
+    lines.push('范围（凭证挂载表 = 服务端真正会放行的）', `  ${'树'.padEnd(w)}  读  写  落盘`)
+    for (const r of rr.rows) {
+      const tag = r.record ? '问答' : r.thought ? '推理' : '·'
+      lines.push(`  ${r.tree.padEnd(w)}  ${mark(r.read)}   ${mark(r.write)}   ${tag}`)
+    }
+  }
+  lines.push('', '自动落盘', `  问答 → ${rr.recordScope || '（未声明——不会落盘）'}`)
+  if (rr.thoughtScope) lines.push(`  推理 → ${rr.thoughtScope}`)
+  if (!rr.recordWritable) {
+    lines.push('', `⚠ 落点 ${rr.recordScope} 不在可写的树上：写入会被服务端拒（403），表现为「记忆不存了」。`)
+  }
+  if (!rr.thoughtWritable) lines.push('', `⚠ 推理落点 ${rr.thoughtScope} 不在可写的树上。`)
+  return lines.join('\n')
+}
+
 function authHeaders(token, extra = {}) {
   return token ? { ...extra, Authorization: `Bearer ${token}` } : { ...extra }
 }
@@ -421,8 +552,12 @@ function statusText(cfg, st, sc) {
   return [
     `记忆库: ${st.enabled ? '已接入（on）' : '未接入（off）'}`,
     `身份: ${st.identityName || '（未装载）'}`,
-    `落盘目标: ${sc.recordScope || '（未声明——不会落盘）'}`,
     `可用身份: ${identityList(cfg).join(', ') || '（没有）'}`,
+    '',
+    // 三组范围排成表：可读 / 可写 / 自动落盘。这是「我能碰什么」的
+    // 唯一回答处——原先只有一行「落盘目标」，读不出 main 在不在里面，
+    // 而那正是用户上一次问的问题。
+    renderRanges(rangeReport(cfg, st.identityName)),
     '',
     '用法：',
     '  /mem load <name>  装载身份（接入记忆库）',
@@ -468,7 +603,14 @@ export async function runMemCommand(cfg, inv) {
       }
     }
     setSessionState(sid, true, name)
-    return { kind: 'success', text: `已装载 ${name}，记忆库已接入，落点 ${sc.recordScope}` }
+    // 装载是「现在我能碰什么」变了的时刻，把三组范围一起给出来——
+    // 只回一句「已装载」，用户下一个问题必然是「那我能读哪些」。
+    return {
+      kind: 'success',
+      text: `已装载 ${name}，记忆库已接入。
+
+${renderRanges(rangeReport(cfg, name))}`,
+    }
   }
 
   if (sub === 'unload') {
