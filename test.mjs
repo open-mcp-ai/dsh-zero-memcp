@@ -109,7 +109,13 @@ assert.equal(on.reg.sections[0].text, '记忆入口是 mem 工具；你的身份
 assert.deepEqual(on.reg.tools.map((t) => t.name), ['mem'])
 // 工具的输出声明是纯文本：MCP 信封不许漏给模型。
 assert.equal(on.reg.tools[0].output.schema.type, 'string')
-assert.deepEqual(on.reg.listeners.map(([e]) => e).sort(), ['agent/pre-step', 'agent/turn-stopping'])
+// 两个 pre-step：一个是装载后的身份行，一个是联想。
+// 顺序无关，但**数量要钉住**——少一个就是少了一次注入，
+// 而那种缺失在运行时表现为「模型不认得自己」，不报错。
+assert.deepEqual(
+  on.reg.listeners.map(([e]) => e).sort(),
+  ['agent/pre-step', 'agent/pre-step', 'agent/turn-stopping'],
+)
 // 命令名必须是 dsh 认的形状：`:` 不在 [a-z0-9_-] 里，/mem:load 会被当成普通消息。
 assert.deepEqual(on.reg.commands.map((c) => c.name), ['mem'])
 assert.match(on.reg.commands[0].input.hint, /load <name>/)
@@ -225,28 +231,73 @@ console.log('ok — 传输：tools/call 形状、Bearer、服务端错误原样�
 // 是 harness 收下一条它会当真历史的消息。
 const pre = fakeCtx()
 apply(pre, { enabled: true, endpoint, identityName: 'weft' })
-const preStep = pre.reg.listeners.find(([e]) => e === 'agent/pre-step')[1]
+// pre-step 是 waterfall：现在有两个监听器（装载后的身份行、联想），
+// 真实路径是它们按注册顺序串起来跑。只取一个来测，测的是一条现实中
+// 不存在的路径——上一次改动就是被这个坑住的（钩子数从 1 变 2）。
+const preSteps = pre.reg.listeners.filter(([e]) => e === 'agent/pre-step').map(([, fn]) => fn)
+const runPreStep = async (payload, base) => {
+  let i = 0
+  const chain = async () => (i < preSteps.length ? preSteps[i++](payload, chain) : base())
+  return chain()
+}
 const next = async () => ({
   kind: 'enter',
   messages: [{ id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '记忆里有什么' }] }],
 })
-const d1 = await preStep(
+const d1 = await runPreStep(
   { messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '记忆里有什么' }] }], agent: { session: { id: 's-1' } } },
   next,
 )
-const injected = d1.messages.at(-1)
-assert.equal(d1.messages.length, 2, '原来的那条要在，联想是追加')
+// 原来的那条要在，两条注入都是追加。
+// 顺序不去钉：两条监听器各自在 next() 之后追加，谁在外层谁靠后——
+// 那是注册顺序的实现细节，钉它只会让下一次改动白挂一次测试。
+assert.equal(d1.messages.length, 3, '原文 + 身份行 + 联想')
+assert.equal(d1.messages[0].id, 'u1')
+const injected = d1.messages.find((m) => m.source.form === 'recall')
 assert.equal(injected.role, 'user')
-assert.equal(injected.source.form, 'recall')
 assert.ok(injected.id, '缺 id 的注入消息，harness 会拒收')
 assert.match(injected.content[0].text, /<recalled_memories>[\s\S]*A\/b@main:fact\/x\.md/)
+
+// 装载后的身份行：内容是「你现在是谁」，且只有装过身份才有。
+// 这一条是这次要修的那个 bug（/mem load zero 之后模型不认得自己）。
+const ident = d1.messages.find((m) => m.source.form === 'identity')
+assert.ok(ident, '装载了身份就必须注入一行「你是谁」')
+assert.match(ident.content[0].text, /当前身份：weft/)
+assert.match(ident.content[0].text, /先用 mem 查自己的记录再答/)
 // 同一个问题在下一步不再联想一遍：一轮里工具调用之间会走好几步。
-const d2 = await preStep(
+const d2 = await runPreStep(
   { messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '记忆里有什么' }] }], agent: { session: { id: 's-1' } } },
   next,
 )
-assert.equal(d2.messages.length, 1, '同一个问题只联想一次')
-console.log('ok — 联想：注入的形状、一轮只联想一次')
+assert.equal(d2.messages.length, 1, '同一个问题只联想一次，身份行也只注入一次')
+// 换身份必须重新注入。
+//
+// 不重新注入的症状：/mem load A 之后模型知道自己是 A，/mem load B 之后
+// 它仍然以为自己是 A——因为「已注入」的标记还停在 A，B 那一行永远等不到。
+// 而屏幕上 /mem load B 明明回了「已装载 B」。
+// 换身份得走真的 runMemCommand，而它要求名字在 personas 或 tokens 里
+// （拼错的名字会装上一张全局凭证，后果比报错难查得多）。
+await runMemCommand(
+  {
+    enabled: true,
+    endpoint,
+    identityName: 'weft',
+    personas: { 'zero-dogfood': { recordScope: 'A/b@main:fact' } },
+    tokens: { 'zero-dogfood': 't' },
+  },
+  // 独立的 session id：SESSIONS 是按 id 全局共享的，用 's-1' 会把
+  // 后面的落盘测试也换成 zero-dogfood，症状是它报一个跟身份无关的路径错。
+  { rawInput: 'load zero-dogfood', agent: { session: { id: 's-ident' } } },
+)
+const d3 = await runPreStep(
+  { messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '换个人问' }] }], agent: { session: { id: 's-ident' } } },
+  next,
+)
+const ident2 = d3.messages.find((m) => m.source?.form === 'identity')
+assert.ok(ident2, '换身份之后必须重新注入一行')
+assert.match(ident2.content[0].text, /当前身份：zero-dogfood/)
+
+console.log('ok — 联想：注入的形状、一轮只联想一次、换身份重新注入')
 
 // ── 落盘：一轮跑完，服务端收到的那一条 ────────────────
 // 这是插件里唯一有分支的逻辑（挑问、挑答、去重、拼落点），所以它必须有条

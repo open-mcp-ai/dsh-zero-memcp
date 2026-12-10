@@ -30,7 +30,31 @@ export const inject = ['tools', 'systemPrompt', 'commands']
 const MEM_TOOL = 'mem'
 
 // 身份块：和 pi 侧同一个字符串。两个运行时对模型说同一句话，才叫同一个身份。
+// 身份提示。**两段，不是一个开关能概括的事**：
+//
+//   IDENTITY  常驻：记忆库是身份的权威来源（每轮都在系统提示里）
+//   identityLine  装载后才出现：这个会话现在是什么身份、落在哪
+//
+// # 为什么要第二段（2026-12-10 用户实测「/mem load zero 挂身份怎么不理我」）
+//
+// 第一段只说「身份在记忆库里」，没说「被问到你自己的时候要去查」。
+// 两句话的差别在实测里就是「模型答『我是一个 AI 助手』」与
+// 「模型去 mem 查自己的记录再答」的差别。
+//
+// 而这一段不能写进常驻的系统提示：它是**会话级**的，/mem load 换身份时
+// 必须跟着变。系统提示的 section 在 apply 时注册一次，拿不到会话；
+// 所以它走 pre-step 注入——那条路本来就有，且天然是每会话的。
 const IDENTITY = '记忆入口是 mem 工具；你的身份与规则在记忆库里，以它为准。'
+const IDENTITY_LOOKUP =
+  '被问到你是谁、做什么、有什么规则时，先用 mem 查自己的记录再答；' +
+  '不确定就说不确定，不要编造。'
+
+/** 装载身份后要注入的那一行。名字与落点都写出来，模型才不用猜。 */
+export function identityLine(cfg, name) {
+  const sc = scopesFor(cfg, name)
+  const where = sc.recordScope ? `落点 ${sc.recordScope}` : '尚未声明落点（不会自动记录）'
+  return `当前身份：${name}（${where}）。${IDENTITY_LOOKUP}`
+}
 
 // 工具说明故意比 pi 侧短：完整动词表由服务端的 `help` 输出，插件抄一份就是
 // 第二份会漂移的文档（pi 那份已经从 40 行漂成了 60 行）。
@@ -197,7 +221,13 @@ export function writtenOf(st) {
 export function setSessionState(sid, enabled, identityName) {
   const st = SESSIONS.get(sid) || {}
   st.enabled = enabled
-  st.identityName = identityName || ''
+  const name = identityName || ''
+  // 换了身份（或卸下）就清掉「已宣告」标记，让下一次 pre-step 重新注入一行。
+  //
+  // 不清的后果实测很隐蔽：/mem load A → /mem load B 之后模型仍然以为自己是 A，
+  // 因为 B 那一行永远等不到注入（标记还停在 A）。
+  if (st.identityName !== name) st.announced = ''
+  st.identityName = name
   SESSIONS.set(sid, st)
   return st
 }
@@ -498,6 +528,50 @@ export function apply(ctx, row = {}) {
         text: IDENTITY,
       }),
     'zero-memcp.identity',
+  )
+
+  // ── 1b. 装载后的身份行 ────────────────────────────────────────────
+  //
+  // 与上面那条常驻提示分工不同：常驻那条说「身份在记忆库里」，
+  // 这条说「你现在是哪一个」。后者是会话级的，/mem load 换身份时必须跟着变。
+  //
+  // 为什么走 pre-step 而不是系统提示 section：section 在 apply 时注册一次，
+  // 拿不到会话（AssembleContext 只给 scope）；而 pre-step 天然每会话、每步，
+  // 手上就有 agent。
+  //
+  // 只注入一次：这些消息会留在会话里，每步一条会把上下文塞满。
+  // st.announced 记着上次注入的名字，换身份时被 setSessionState 清掉。
+  //
+  // 不挂在 cfg.recall 下面：身份注入与联想是两个开关。联想关掉的人
+  // 仍然需要知道「你是谁」这件事——那正是这次要修的那个 bug。
+  ctx.effect(
+    () =>
+      ctx.on('agent/pre-step', async (payload, next) => {
+        const decision = await next()
+        if (decision.kind === 'reject') return decision
+        const sid = payload?.agent?.session?.id || 'oneshot'
+        const st = sessionState(cfg, sid)
+        if (!st.enabled || !st.identityName) return decision
+        if (st.announced === st.identityName) return decision
+        st.announced = st.identityName
+        return {
+          ...decision,
+          messages: [
+            ...decision.messages,
+            {
+              id: randomUUID(),
+              role: 'user',
+              content: [{ type: 'text', text: identityLine(cfg, st.identityName) }],
+              source: {
+                kind: 'zero-memcp',
+                form: 'identity',
+                summary: `zero-memcp 身份 ${st.identityName}`,
+              },
+            },
+          ],
+        }
+      }),
+    'zero-memcp.identity-line',
   )
 
   // ── 2. mem 工具 ──────────────────────────────────────────────────
