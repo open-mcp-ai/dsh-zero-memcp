@@ -7,12 +7,10 @@
   "main": "index.mjs",
   "exports": {
     ".": "./index.mjs",
-    "./transport": "./transport.mjs",
     "./package.json": "./package.json"
   },
   "files": [
     "index.mjs",
-    "transport.mjs",
     "cordis.patch.yml",
     "README.md",
     "LICENSE"
@@ -24,6 +22,7 @@
   },
   "dependencies": {
     "@open-mcp-ai/zero-memcp": "^0.1.0",
+    "@open-mcp-ai/zero-memcp-js": "file:../zero-memcp-js",
     "smol-toml": "^1.9.1"
   },
   "engines": {

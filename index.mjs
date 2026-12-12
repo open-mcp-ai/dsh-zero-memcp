@@ -22,7 +22,12 @@ import { createHash, randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { parse as parseToml } from 'smol-toml'
-import { createTransport } from './transport.mjs'
+import {
+  createTransport,
+  callMem as callMemOn,
+  putRound as putRoundOn,
+  roundPieces,
+} from '@open-mcp-ai/zero-memcp-js'
 
 export const name = 'zero-memcp'
 export const inject = ['tools', 'systemPrompt', 'commands']
@@ -366,21 +371,11 @@ export function setSessionState(sid, enabled, identityName) {
 /**
  * 服务端唯一的 MCP 工具。正文通过 vars/args 走数据，不拼进 cmd。
  *
- * args 两种形状都收：数组是位置值（$1、$2），对象是命名值（$q、$a）。
- * 对象这一条是 round 最短写法的前提——cmd 里一个引用都不写，整张表
- * 就是这一轮（见 putRound）。
+ * 传输与请求形状在 @open-mcp-ai/zero-memcp-js 里定义一次——这里只负责
+ * 「这台机器该用哪张凭证、连接复用多久」，那是宿主的策略。
  */
 export async function callMem(cfg, cmd, { vars, args } = {}, { timeoutMs = 15000, signal } = {}) {
-  const rpcArgs = { cmd }
-  if (vars && Object.keys(vars).length) rpcArgs.vars = vars
-  // 对象的 `length` 是 undefined，所以不能只判 args.length：那会让
-  // 对象形状被静默丢掉，而调用方以为传了。
-  const argsGiven = Array.isArray(args)
-    ? args.length > 0
-    : args && typeof args === 'object' && Object.keys(args).length > 0
-  if (argsGiven) rpcArgs.args = args
-  // 连接由传输层管：stdio 拉起子进程，http 打端口。上面这层看不出区别。
-  return transportFor(cfg).call(rpcArgs, { timeoutMs, signal })
+  return callMemOn(transportFor(cfg), cmd, { vars, args, timeoutMs, signal })
 }
 
 /**
@@ -860,18 +855,21 @@ export function apply(ctx, row = {}) {
 
 
 /**
- * 一轮 = 逐片 put，同一个 --session + 同一个 --at。
+ * 一轮 = 一次 put，整张 {片名: 正文} 表。
  *
- * 片名（q.md / a.md / t/NNN.md）与轮次目录都由服务端拼：调用方只给
- * 时刻和片名，不给日期/槽/轮次 id——那套布局住在 writenote.go，
- * 抄一份到调用方就是一个迟早会漂的副本。
+ * 片名（q.md / a.md / t/NNN.md）与轮次目录都由服务端拼：调用方只给时刻
+ * 和片名，不给日期/槽/轮次 id——那套布局住在 writenote.go，抄一份到
+ * 调用方就是一个迟早会漂的副本。
+ *
+ * # 为什么不是逐片写
+ *
+ * 旧写法是 N 次 put、共用一个 --at。它有三个代价：N 次往返、N 次落点
+ * 解析，以及「写了 3 片中的 2 片」这种半成品状态——看起来成功，实际
+ * 缺片。现在服务端认整表（cmd 里一个引用都不写，表就是这一轮），
+ * 一次调用要么全落，要么报错并说出已写了哪几片。
  *
  * 时刻只取一次。每次 put 各自取 time.Now() 的话，微秒、序号、甚至
- * 槽目录都不同——一轮被拆成几轮，召回命中一片思维链就找不到它的
- * 问答了。
- *
- * 落盘不是原子的：中途失败会抛出，调用方知道这一轮不完整。
- * 「写了 3 片中的 2 片」比「什么都没写」危险，因为它看起来是成功的。
+ * 槽目录都不同——一轮被拆成几轮，召回命中一片思维链就找不到它的问答了。
  */
 async function putRound(cfg, scopes, turn, session) {
   // 没有身份就不写。
@@ -883,51 +881,25 @@ async function putRound(cfg, scopes, turn, session) {
   // 卸下后照样继续写，于是「卸下」只是一句空话。
   // 与 recall 同一个判据：recall 早就靠 st.enabled 拦住了。
   if (!scopes.name) return []
-  const where = `${String(scopes.recordScope || '').replace(/\/$/, '')}/`
-  if (!where.trim() || where === '/') return []
+  const target = splitScope(String(scopes.recordScope || ''))
+  if (!target.tree) return []
   // 轮次部件必须有会话：服务端会拒，拒在这里省一次往返。
   if (!session) return []
 
-  const pieces = []
-  const q = String((turn && turn.q) || '').trim()
-  const a = String((turn && turn.a) || '').trim()
-  if (q) pieces.push({ as: 'q.md', text: q })
-  if (a) pieces.push({ as: 'a.md', text: a })
-  chunkThinking(String((turn && turn.thought) || '')).forEach((c, i) =>
-    pieces.push({ as: `t/${String(i + 1).padStart(3, '0')}.md`, text: c }),
-  )
-  if (!pieces.length) return []
-
-  const at = new Date().toISOString()
-  const written = []
-  for (const p of pieces) {
-    const cmd = `put ${where} --session ${String(session)} --at ${at} --as ${p.as} $TEXT`
-    written.push(await callMem(cfg, cmd, { vars: { TEXT: p.text } }, { timeoutMs: cfg.recordTimeoutMs }))
+  const round = {
+    branch: target.tree,
+    path: target.path,
+    session: String(session),
+    at: new Date().toISOString(),
+    q: (turn && turn.q) || '',
+    a: (turn && turn.a) || '',
+    thought: (turn && turn.thought) || '',
   }
-  return written
-}
+  // 一片都没有就不发这一次调用：put 会拒空表，而拒在这里能省一次往返。
+  if (!Object.keys(roundPieces(round)).length) return []
 
-/**
- * 思维链切片。
- *
- * 切片是为了每片都能被单独检索（一片 = 一个向量），
- * 而不是因为服务端有什么单文件上限。切点尽量选在空行处，
- * 实在没有就硬切——硬切只影响一片的边界，丢片会丢内容。
- */
-export function chunkThinking(text, limit = 4000) {
-  const t = String(text || '').trim()
-  if (!t) return []
-  if (t.length <= limit) return [t]
-  const out = []
-  let rest = t
-  while (rest.length > limit) {
-    const win = rest.slice(0, limit)
-    let cut = win.lastIndexOf('\n\n')
-    if (cut < limit / 2) cut = win.lastIndexOf('\n')
-    if (cut < limit / 2) cut = limit
-    out.push(rest.slice(0, cut).trim())
-    rest = rest.slice(cut).trim()
-  }
-  if (rest) out.push(rest)
-  return out
+  const { text } = await putRoundOn(transportFor(cfg), round, {
+    timeoutMs: cfg.recordTimeoutMs,
+  })
+  return [text]
 }

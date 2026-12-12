@@ -366,19 +366,22 @@ const agent = {
 stopping({ agent })
 await new Promise((r) => setTimeout(r, 50))
 const puts = seen.filter((s) => s.json?.params?.arguments?.cmd?.startsWith('put '))
-assert.equal(puts.length, 2, `一问一答 = 两片 put：seen=${JSON.stringify(seen.map((s) => s.json?.params?.arguments))}`)
+assert.equal(
+  puts.length,
+  1,
+  `一问一答 = 一次 put、一张表：seen=${JSON.stringify(seen.map((s) => s.json?.params?.arguments))}`,
+)
 
-// 同一轮的两片必须带同一个 --at 与同一个 --session：不同就落进两个
-// 目录，召回命中一片就找不到它的问答。片名由这里给（q.md / a.md）。
-const cmds = puts.map((s) => s.json.params.arguments.cmd)
-assert.match(cmds[0], /^put A\/b@main\.record:record\/ --session s-1 --at \S+ --as q\.md \$TEXT$/, cmds[0])
-assert.match(cmds[1], /^put A\/b@main\.record:record\/ --session s-1 --at \S+ --as a\.md \$TEXT$/, cmds[1])
-const at = (c) => c.match(/--at (\S+)/)[1]
-assert.equal(at(cmds[0]), at(cmds[1]), '同一轮的所有片必须共用一个 --at')
-
-// 正文走 vars，不拼进 cmd。
-const bodies = puts.map((s) => s.json.params.arguments.vars.TEXT)
-assert.deepEqual(bodies, ['记住这件事', '记下了'])
+// 一轮就是一次调用：一个 --at、一个 --session，正文是整张 {片名: 正文} 表。
+// 分 N 次写会带来 N 次往返和「写了 3 片中的 2 片」这种半成品状态。
+const one = puts[0].json.params.arguments
+assert.match(
+  one.cmd,
+  /^put record\/ --branch A\/b@main\.record --session s-1 --at \S+$/,
+  one.cmd,
+)
+assert.deepEqual(one.args, { 'q.md': '记住这件事', 'a.md': '记下了' })
+assert.equal(one.vars, undefined, '整表走 args，不该再有 vars')
 
 // 同一轮重复触发只写一次：全文哈希去重，不是前缀。
 seen.length = 0
@@ -386,7 +389,7 @@ stopping({ agent })
 await new Promise((r) => setTimeout(r, 50))
 assert.equal(seen.filter((s) => s.json?.params?.arguments?.cmd?.startsWith('put ')).length, 0)
 
-console.log('ok — 落盘：逐片 put、共用 --at、去重')
+console.log('ok — 落盘：一轮一次 put、共用 --at、去重')
 
 // 没有身份就不写。
 //
@@ -429,7 +432,9 @@ console.log('ok — 未装载身份时不落盘')
 // stdio 那条用一个假的子进程脚本模拟 zero-memcp daemon stdio——
 // 它按行读 JSON-RPC，回一个 tools/call 结果。
 {
-  const { createTransport } = await import('./transport.mjs')
+  // 传输层测试现在住在 zero-memcp-js（那份实现是搬过去的，不是抄的）：
+  // 这里只验 dsh 侧仍然能从包里拿到可用的传输。
+  const { createTransport } = await import('@open-mcp-ai/zero-memcp-js')
   const { mkdtempSync: mk, writeFileSync: wr } = await import('node:fs')
   const { tmpdir: td } = await import('node:os')
   const { join: jn } = await import('node:path')
