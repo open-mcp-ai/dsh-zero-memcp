@@ -22,7 +22,7 @@
   },
   "dependencies": {
     "@open-mcp-ai/zero-memcp": "^0.1.0",
-    "@open-mcp-ai/zero-memcp-js": "file:../zero-memcp-js",
+    "@open-mcp-ai/zero-memcp-client": "file:../zero-memcp-client",
     "smol-toml": "^1.9.1"
   },
   "engines": {

@@ -432,9 +432,9 @@ console.log('ok — 未装载身份时不落盘')
 // stdio 那条用一个假的子进程脚本模拟 zero-memcp daemon stdio——
 // 它按行读 JSON-RPC，回一个 tools/call 结果。
 {
-  // 传输层测试现在住在 zero-memcp-js（那份实现是搬过去的，不是抄的）：
+  // 传输层测试现在住在 zero-memcp-client（那份实现是搬过去的，不是抄的）：
   // 这里只验 dsh 侧仍然能从包里拿到可用的传输。
-  const { createTransport } = await import('@open-mcp-ai/zero-memcp-js')
+  const { createTransport } = await import('@open-mcp-ai/zero-memcp-client')
   const { mkdtempSync: mk, writeFileSync: wr } = await import('node:fs')
   const { tmpdir: td } = await import('node:os')
   const { join: jn } = await import('node:path')
