@@ -365,28 +365,28 @@ const agent = {
 }
 stopping({ agent })
 await new Promise((r) => setTimeout(r, 50))
-const rounds = seen.filter((s) => s.json?.params?.arguments?.cmd?.startsWith('round '))
-assert.equal(rounds.length, 1, `一轮只该一次 round：seen=${JSON.stringify(seen.map((s) => s.json?.params?.arguments))}`)
-const arg = rounds[0].json.params.arguments
-// cmd 里一个引用都不写：整张表就是这一轮。带了 $ 就会退回「值必须被引用」
-// 那条路，而那恰恰是把布局又搬回调用方的那条路。
-assert.equal(arg.cmd, 'round A/b@main.record:record/ --session s-1')
-assert.ok(!arg.cmd.includes('$'), `cmd 不该带引用：${arg.cmd}`)
-assert.ok(!arg.vars, `正文不该走 vars 了：${JSON.stringify(arg.vars)}`)
-// q 与 a 是两个字段，不再拼成一篇文章。
-assert.equal(arg.args.q, '记住这件事')
-assert.equal(arg.args.a, '记下了')
-assert.equal(arg.args.t, undefined, 'recordThinking 默认关，不该带思维链')
-// 以上全部由一次往返完成：每片一次 put 的话这里会有 2 条以上。
-assert.equal(seen.length, 1, `一轮应该一次往返：${seen.length}`)
+const puts = seen.filter((s) => s.json?.params?.arguments?.cmd?.startsWith('put '))
+assert.equal(puts.length, 2, `一问一答 = 两片 put：seen=${JSON.stringify(seen.map((s) => s.json?.params?.arguments))}`)
+
+// 同一轮的两片必须带同一个 --at 与同一个 --session：不同就落进两个
+// 目录，召回命中一片就找不到它的问答。片名由这里给（q.md / a.md）。
+const cmds = puts.map((s) => s.json.params.arguments.cmd)
+assert.match(cmds[0], /^put A\/b@main\.record:record\/ --session s-1 --at \S+ --as q\.md \$TEXT$/, cmds[0])
+assert.match(cmds[1], /^put A\/b@main\.record:record\/ --session s-1 --at \S+ --as a\.md \$TEXT$/, cmds[1])
+const at = (c) => c.match(/--at (\S+)/)[1]
+assert.equal(at(cmds[0]), at(cmds[1]), '同一轮的所有片必须共用一个 --at')
+
+// 正文走 vars，不拼进 cmd。
+const bodies = puts.map((s) => s.json.params.arguments.vars.TEXT)
+assert.deepEqual(bodies, ['记住这件事', '记下了'])
 
 // 同一轮重复触发只写一次：全文哈希去重，不是前缀。
 seen.length = 0
 stopping({ agent })
 await new Promise((r) => setTimeout(r, 50))
-assert.equal(seen.filter((s) => s.json?.params?.arguments?.cmd?.startsWith('round ')).length, 0)
+assert.equal(seen.filter((s) => s.json?.params?.arguments?.cmd?.startsWith('put ')).length, 0)
 
-console.log('ok — 落盘：一次 round、整表走 args、去重')
+console.log('ok — 落盘：逐片 put、共用 --at、去重')
 
 // 没有身份就不写。
 //

@@ -860,20 +860,18 @@ export function apply(ctx, row = {}) {
 
 
 /**
- * 一轮一次写：q、a、思维链片落在同一个轮次目录。
+ * 一轮 = 逐片 put，同一个 --session + 同一个 --at。
  *
- * 这是 round 动词存在的原因。早先这里每片一次 put，得自己取一个 at
- * 再传给每一片：每次 put 各自取服务端的 time.Now()，微秒、序号、
- * 甚至槽目录都不同——一轮被拆成几轮，召回命中一片思维链时就找不到
- * 它的问答了。用 --at 把它们绑在一起能行，但那是把服务端的目录布局
- * 抄了一份到调用方。
+ * 片名（q.md / a.md / t/NNN.md）与轮次目录都由服务端拼：调用方只给
+ * 时刻和片名，不给日期/槽/轮次 id——那套布局住在 writenote.go，
+ * 抄一份到调用方就是一个迟早会漂的副本。
  *
- * 现在 cmd 里一个引用都不写，整张 args 表就是这一轮：片名（q.md /
- * a.md / t/NNN.md）与轮次目录全归服务端，时刻也只取一次。
+ * 时刻只取一次。每次 put 各自取 time.Now() 的话，微秒、序号、甚至
+ * 槽目录都不同——一轮被拆成几轮，召回命中一片思维链就找不到它的
+ * 问答了。
  *
- * 服务端是两阶段的（全量校验通过才落盘），所以不再有「写了 3 片
- * 中的 2 片」那种状态——那种状态比什么都没写更危险，因为它看起来
- * 是成功的。
+ * 落盘不是原子的：中途失败会抛出，调用方知道这一轮不完整。
+ * 「写了 3 片中的 2 片」比「什么都没写」危险，因为它看起来是成功的。
  */
 async function putRound(cfg, scopes, turn, session) {
   // 没有身份就不写。
@@ -887,19 +885,26 @@ async function putRound(cfg, scopes, turn, session) {
   if (!scopes.name) return []
   const where = `${String(scopes.recordScope || '').replace(/\/$/, '')}/`
   if (!where.trim() || where === '/') return []
+  // 轮次部件必须有会话：服务端会拒，拒在这里省一次往返。
+  if (!session) return []
 
-  const bag = {}
+  const pieces = []
   const q = String((turn && turn.q) || '').trim()
   const a = String((turn && turn.a) || '').trim()
-  if (q) bag.q = q
-  if (a) bag.a = a
-  const thought = chunkThinking(String((turn && turn.thought) || ''))
-  if (thought.length) bag.t = thought
-  // 全空就不发：一个没有内容的 round 会被服务端拒，而那是一次白跑的往返。
-  if (!bag.q && !bag.a && !bag.t) return []
+  if (q) pieces.push({ as: 'q.md', text: q })
+  if (a) pieces.push({ as: 'a.md', text: a })
+  chunkThinking(String((turn && turn.thought) || '')).forEach((c, i) =>
+    pieces.push({ as: `t/${String(i + 1).padStart(3, '0')}.md`, text: c }),
+  )
+  if (!pieces.length) return []
 
-  const cmd = session ? `round ${where} --session ${String(session)}` : `round ${where}`
-  return [await callMem(cfg, cmd, { args: bag }, { timeoutMs: cfg.recordTimeoutMs })]
+  const at = new Date().toISOString()
+  const written = []
+  for (const p of pieces) {
+    const cmd = `put ${where} --session ${String(session)} --at ${at} --as ${p.as} $TEXT`
+    written.push(await callMem(cfg, cmd, { vars: { TEXT: p.text } }, { timeoutMs: cfg.recordTimeoutMs }))
+  }
+  return written
 }
 
 /**
