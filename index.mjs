@@ -27,7 +27,7 @@ import {
   callMem as callMemOn,
   putRound as putRoundOn,
   roundPieces,
-} from '@open-mcp-ai/zero-memcp-client'
+} from 'zero-memcp-client'
 
 export const name = 'zero-memcp'
 export const inject = ['tools', 'systemPrompt', 'commands']
@@ -371,7 +371,7 @@ export function setSessionState(sid, enabled, identityName) {
 /**
  * 服务端唯一的 MCP 工具。正文通过 vars/args 走数据，不拼进 cmd。
  *
- * 传输与请求形状在 @open-mcp-ai/zero-memcp-client 里定义一次——这里只负责
+ * 传输与请求形状在 zero-memcp-client 里定义一次——这里只负责
  * 「这台机器该用哪张凭证、连接复用多久」，那是宿主的策略。
  */
 export async function callMem(cfg, cmd, { vars, args } = {}, { timeoutMs = 15000, signal } = {}) {

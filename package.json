@@ -1,6 +1,6 @@
 {
   "name": "dsh-zero-memcp",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "description": "DeepSeek Harness plugin: zero-memcp identity, recall, and turn recording, plus one mem tool.",
   "license": "MIT",
   "type": "module",
@@ -21,8 +21,8 @@
     }
   },
   "dependencies": {
-    "@open-mcp-ai/zero-memcp": "^0.1.0",
-    "@open-mcp-ai/zero-memcp-client": "file:../zero-memcp-client",
+    "zero-memcp": "^0.1.2",
+    "zero-memcp-client": "^0.1.3",
     "smol-toml": "^1.9.1"
   },
   "engines": {

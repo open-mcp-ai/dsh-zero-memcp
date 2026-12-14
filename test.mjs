@@ -434,7 +434,7 @@ console.log('ok — 未装载身份时不落盘')
 {
   // 传输层测试现在住在 zero-memcp-client（那份实现是搬过去的，不是抄的）：
   // 这里只验 dsh 侧仍然能从包里拿到可用的传输。
-  const { createTransport } = await import('@open-mcp-ai/zero-memcp-client')
+  const { createTransport } = await import('zero-memcp-client')
   const { mkdtempSync: mk, writeFileSync: wr } = await import('node:fs')
   const { tmpdir: td } = await import('node:os')
   const { join: jn } = await import('node:path')
