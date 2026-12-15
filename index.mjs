@@ -27,6 +27,9 @@ import {
   callMem as callMemOn,
   putRound as putRoundOn,
   roundPieces,
+  parseLand,
+  parseLandSpec,
+  usableRoles,
 } from 'zero-memcp-client'
 
 export const name = 'zero-memcp'
@@ -105,6 +108,11 @@ const DEFAULTS = {
   // 接入开关：false = 这个 profile 不接记忆库，插件什么都不注册。
   enabled: true,
   identityName: '',
+  // 调用时声明的收窄档案（服务端的 X-Memcp-Role）。
+  //
+  // role 是**调用时自报**的：不报就走凭证天花板。它只能更窄，自报不构成
+  // 提权通道，所以放在调用侧没有任何安全代价。
+  role: '',
   // 每个身份自己的落点与检索链，键就是 identityName。与 pi 的 config.toml 同形。
   personas: {},
   tokens: {},
@@ -182,6 +190,11 @@ export function scopesFor(cfg, name) {
     name,
     token: (name && cfg.tokens && cfg.tokens[name]) || cfg.token || '',
     recordScope: p.recordScope || cfg.recordScope || '',
+    // 这个落点是 persona 自己写的，还是从顶层回落的？
+    //
+    // 必须分开：顶层的 recordScope 是这个部署的默认（别的身份在用），
+    // 而 role 的 --land 是**这个身份**明确声明的。回落值不该盖住它。
+    recordFromPersona: !!p.recordScope,
     thoughtScope: p.thoughtScope || cfg.thoughtScope || '',
     recallScopes: list(p.recallScopes).length ? list(p.recallScopes) : list(cfg.recallScopes),
   }
@@ -254,7 +267,7 @@ export function splitScope(scope) {
  *
  * 所以这里既显示两组，也显示它们是否对得上。
  */
-export function rangeReport(cfg, name) {
+export function rangeReport(cfg, name, land) {
   const sc = scopesFor(cfg, name)
   const info = credentialInfo(sc.token)
   const mounts = info
@@ -263,7 +276,11 @@ export function rangeReport(cfg, name) {
         cap: String(m.cap || info.cap || ''),
       }))
     : []
-  const record = splitScope(sc.recordScope)
+  // 实际落盘的那一条：persona 写的最优先，其次是 role 的 land，
+  // 最后才是顶层默认。与 putRound 用同一个判据——表里显示的和实际写的
+  // 不一致，比不显示更糟。
+  const effective = sc.recordFromPersona ? sc.recordScope : landScope(land) || sc.recordScope
+  const record = splitScope(effective)
   const thought = splitScope(sc.thoughtScope)
   const rows = mounts.map((m) => ({
     tree: m.tree,
@@ -277,7 +294,7 @@ export function rangeReport(cfg, name) {
     open: !info,
     credential: info,
     rows,
-    recordScope: sc.recordScope,
+    recordScope: effective,
     thoughtScope: sc.thoughtScope,
     // 落点必须落在一棵可写的树上，否则每一次写入都是 403。
     recordWritable: !record.tree || rows.some((r) => r.tree === record.tree && r.write),
@@ -318,8 +335,90 @@ export function renderRanges(rr) {
   return lines.join('\n')
 }
 
+// 当前进程声明的 role。
+//
+// 与凭证同一层：transportFor 缓存的是**一张凭证**的连接，而凭证本身就是
+// 进程级的（见 scopesFor）。role 跟着它走，就不会出现「同一条连接上
+// 一半请求带 role、一半不带」这种谁也说不清的状态。
+let ACTIVE_ROLE = ''
+
 function authHeaders(token, extra = {}) {
-  return token ? { ...extra, Authorization: `Bearer ${token}` } : { ...extra }
+  const h = token ? { ...extra, Authorization: `Bearer ${token}` } : { ...extra }
+  if (ACTIVE_ROLE) h['X-Memcp-Role'] = ACTIVE_ROLE
+  return h
+}
+
+/** 这个凭证的落点：role 里配的那一条，读一次记住。 */
+let LAND_CACHE
+
+/** 这张凭证能声明哪些 role——同样是服务端的事实，读一次记住。 */
+let ROLES_CACHE
+
+/** 可声明的 role 名单（读不到就是空数组，不猜）。 */
+async function rolesOf(cfg) {
+  if (ROLES_CACHE !== undefined) return ROLES_CACHE
+  try {
+    ROLES_CACHE = await usableRoles(transportFor(cfg), cfg, () => authHeaders(scopesFor(cfg).token))
+  } catch {
+    ROLES_CACHE = []
+  }
+  return ROLES_CACHE
+}
+
+/**
+ * 从服务端读落点（`whoami` 的 Land 行，与 /identity 同源）。
+ *
+ * 落点写在 role 里，而 role 是服务端的事实——调用方读回来用，不自己配一份。
+ * 读不到就是 null：**不猜**。猜出来的落点会把记忆写进一棵没人指定过的树。
+ */
+export async function landOf(cfg) {
+  if (LAND_CACHE !== undefined) return LAND_CACHE
+  LAND_CACHE = null
+  // http 模式走 /identity（那是「这个身份是什么」的唯一入口，落点是其中
+  // 一部分）；stdio 模式没有这个端点，用 whoami——它报的是同一个值。
+  if ((cfg.transport || 'http') === 'http' && cfg.endpoint) {
+    try {
+      const res = await fetch(`${cfg.endpoint}/identity`, {
+        headers: authHeaders(scopesFor(cfg).token),
+        signal: AbortSignal.timeout(5000),
+      })
+      if (res.ok) {
+        const body = await res.json()
+        LAND_CACHE = parseLandSpec(body?.land) || null
+        return LAND_CACHE
+      }
+    } catch {
+      // 落到 whoami：一条读不到不该让落盘整个不可用。
+    }
+  }
+  try {
+    LAND_CACHE = parseLand(String(await callMem(cfg, 'whoami')))
+  } catch {
+    LAND_CACHE = null
+  }
+  return LAND_CACHE
+}
+
+/** 落点排成 scope 写法 `proj@branch:tree`；没有就是空串。 */
+export function landScope(land) {
+  return land ? `${land.project}@${land.branch}:${land.tree}` : ''
+}
+
+/**
+ * 这个身份实际会落盘的 scope。三个来源，按优先级：
+ *
+ *   1. persona 自己写的 recordScope —— 人明确写下的，最优先
+ *   2. role 的 --land             —— 这个身份挂的档案声明的落点
+ *   3. 顶层的 recordScope         —— 部署默认，别的身份在用
+ *
+ * 为什么 2 要压过 3：顶层那份是**部署**的默认，回落过来的值不为空并不
+ * 说明它对这个身份有意。而 role 是这一步调用自己挂的，它说的落点是
+ * 这个身份的事。反过来排的后果实测过：personas 里只写了 recallScopes，
+ * 落盘就静默落到顶层那条只读分支上，写不进去还不报错。
+ */
+async function landingScope(cfg, sc) {
+  if (sc.recordFromPersona) return sc.recordScope
+  return landScope(await landOf(cfg)) || sc.recordScope || ''
 }
 
 // ── 会话级开关 ───────────────────────────────────────────────────
@@ -543,7 +642,7 @@ function identityList(cfg) {
   return [...names].sort()
 }
 
-function statusText(cfg, st, sc) {
+function statusText(cfg, st, sc, land) {
   return [
     `记忆库: ${st.enabled ? '已接入（on）' : '未接入（off）'}`,
     `身份: ${st.identityName || '（未装载）'}`,
@@ -552,12 +651,14 @@ function statusText(cfg, st, sc) {
     // 三组范围排成表：可读 / 可写 / 自动落盘。这是「我能碰什么」的
     // 唯一回答处——原先只有一行「落盘目标」，读不出 main 在不在里面，
     // 而那正是用户上一次问的问题。
-    renderRanges(rangeReport(cfg, st.identityName)),
+    renderRanges(rangeReport(cfg, st.identityName, land)),
     '',
     '用法：',
     '  /mem load <name>  装载身份（接入记忆库）',
     '  /mem unload       卸下身份（完全关闭）',
     '  /mem sync         立刻把本会话存一次',
+    '  /mem role         看当前与可用的 role',
+    '  /mem role <name>  挂载收窄档案（/mem role off 卸下）',
   ].join('\n')
 }
 
@@ -591,10 +692,12 @@ export async function runMemCommand(cfg, inv) {
     }
     // 落点必须存在：load 承诺的「自动记录」依靠它。宁可不装，也不留半开状态。
     const sc = scopesFor(cfg, name)
-    if (!sc.recordScope) {
+    // 落点有两个来源：personas 里写的 recordScope，或 role 的 --land。
+    // 只查前者会把「落点住在 role 里」的部署挡在门外。
+    if (!(await landingScope(cfg, sc))) {
       return {
         kind: 'error',
-        text: `身份 "${name}" 没有声明落点（personas.${name}.recordScope），装载后无法记录。先在 ~/.zero-memcp.toml 里补上。`,
+        text: `身份 "${name}" 没有落点：personas.${name}.recordScope 没写，挂的 role 也没有 --land，装载后无法记录。`,
       }
     }
     setSessionState(sid, true, name)
@@ -604,7 +707,7 @@ export async function runMemCommand(cfg, inv) {
       kind: 'success',
       text: `已装载 ${name}，记忆库已接入。
 
-${renderRanges(rangeReport(cfg, name))}`,
+${renderRanges(rangeReport(cfg, name, await landOf(cfg)))}`,
     }
   }
 
@@ -614,10 +717,55 @@ ${renderRanges(rangeReport(cfg, name))}`,
     return { kind: 'success', text: '已卸下，记忆库关闭：不注入、不召回、不记录。' }
   }
 
+  if (sub === 'role') {
+    // 挂载/卸下收窄档案。没有参数就是「现在挂的是哪个 + 我还能挂哪些」。
+    const avail = await rolesOf(cfg)
+    const list = avail.length ? avail.join(', ') : '（没有：这张凭证没有绑定任何 role）'
+    if (!arg) {
+      return {
+        kind: 'success',
+        text: ACTIVE_ROLE
+          ? `当前 role：${ACTIVE_ROLE}
+可用 role：${list}
+
+${renderRanges(rangeReport(cfg, st.identityName, await landOf(cfg)))}`
+          : `未挂载 role（走凭证天花板）。
+可用 role：${list}
+
+用法：/mem role <name> | /mem role off`,
+      }
+    }
+    const next = /^(off|none|-)$/i.test(arg) ? '' : arg
+    // 拼错的 role 名当场报：留到下一次写入才 403 的话，症状是
+    // 「记忆莫名其妙不存了」，而真相只是少打了一个字母。
+    if (next && avail.length && !avail.includes(next)) {
+      return {
+        kind: 'error',
+        text: `这张凭证不能声明 role "${next}"。可用：${list}（绑给这个身份的才算数）。`,
+      }
+    }
+    ACTIVE_ROLE = next
+    LAND_CACHE = undefined
+    ROLES_CACHE = undefined
+    // 落点是 role 的事，换了 role 就要重新问一次服务端——顺手读一遍，
+    // 读不到也不报错：那是 role 没配 land，不是命令失败。
+    const land = next ? await landOf(cfg) : null
+    return {
+      kind: 'success',
+      text: next
+        ? `已挂载 role ${next}${land ? `，落点 ${landScope(land)}` : '（role 未配落点）'}
+
+${renderRanges(rangeReport(cfg, st.identityName, land))}`
+        : '已卸下 role，回到凭证天花板。',
+    }
+  }
+
   if (sub === 'sync') {
     if (!st.enabled) return { kind: 'error', text: '记忆库未接入：先 /mem load <name>' }
     const sc = scopesFor(cfg, st.identityName)
-    if (!sc.recordScope) return { kind: 'error', text: `身份 "${st.identityName}" 没有声明落点，无法记录。` }
+    if (!(await landingScope(cfg, sc))) {
+      return { kind: 'error', text: `身份 "${st.identityName}" 没有落点（配置没写，role 也没有 --land），无法记录。` }
+    }
     let msgs = []
     try {
       msgs = inv.agent.session.deriveMessages()
@@ -631,7 +779,7 @@ ${renderRanges(rangeReport(cfg, name))}`,
       const key = createHash('sha256').update(String(t.a)).digest('hex')
       if (seen.has(key)) continue
       try {
-        await putRound(cfg, sc, { ...t, thought: cfg.recordThinking ? t.thought : '' }, sid)
+        await putRound(cfg, sc, { ...t, thought: cfg.recordThinking ? t.thought : '' })
       } catch (err) {
         // 不完整比「已同步」更重要：水位没到顶意味着下一次还要补。
         return { kind: 'error', text: `同步未完整落盘：已写 ${n} 条，还有内容没写进去（${err && err.message}）。` }
@@ -642,7 +790,7 @@ ${renderRanges(rangeReport(cfg, name))}`,
     return { kind: 'success', text: n > 0 ? `已同步 ${n} 条问答到 mem` : '已是最新，无新内容需要同步' }
   }
 
-  return { kind: 'success', text: statusText(cfg, st, scopesFor(cfg, st.identityName)) }
+  return { kind: 'success', text: statusText(cfg, st, scopesFor(cfg, st.identityName), await landOf(cfg)) }
 }
 
 export function apply(ctx, row = {}) {
@@ -651,6 +799,9 @@ export function apply(ctx, row = {}) {
     dbg('disabled', {})
     return
   }
+  // 配置里写了 role 就当开场就挂着——不然配置项是个摆设，
+  // 用户每次开会话都得再敲一遍 /mem role。
+  if (cfg.role) ACTIVE_ROLE = cfg.role
   const scopes = scopesFor(cfg)
   dbg('apply', { endpoint: cfg.endpoint, identity: scopes.name, record: scopes.recordScope })
 
@@ -745,8 +896,8 @@ export function apply(ctx, row = {}) {
       ctx.commands.register({
         definitionId: 'zero-memcp',
         name: 'mem',
-        description: '记忆库：状态 / load <name> / unload / sync',
-        input: { hint: '[load <name>|unload|sync]' },
+        description: '记忆库：状态 / load <name> / unload / sync / role [name]',
+        input: { hint: '[load <name>|unload|sync|role [name]]' },
         handler: (inv) => runMemCommand(cfg, inv),
       }),
     'zero-memcp.command',
@@ -815,7 +966,8 @@ export function apply(ctx, row = {}) {
           const st = sessionState(cfg, sid)
           if (!st.enabled) return
           const sc = scopesFor(cfg, st.identityName)
-          if (!sc.recordScope) return
+          // 没有配置落点时可以靠 role 的 land；两边都没有才真是不写。
+          if (!(await landingScope(cfg, sc))) return
           let t = { q: '', a: '', thought: '' }
           try {
             t = turnText(agent.session.deriveMessages())
@@ -843,7 +995,7 @@ export function apply(ctx, row = {}) {
           //
           // 但绝不抛：抛出去会让这一轮失败，而落盘失败不该是对话失败。
           try {
-            await putRound(cfg, sc, { q: t.q, a: t.a, thought: cfg.recordThinking ? t.thought : '' }, sid)
+            await putRound(cfg, sc, { q: t.q, a: t.a, thought: cfg.recordThinking ? t.thought : '' })
           } catch (err) {
             dbg('put_failed', { err: String(err && err.message) })
           }
@@ -871,7 +1023,7 @@ export function apply(ctx, row = {}) {
  * 时刻只取一次。每次 put 各自取 time.Now() 的话，微秒、序号、甚至
  * 槽目录都不同——一轮被拆成几轮，召回命中一片思维链就找不到它的问答了。
  */
-async function putRound(cfg, scopes, turn, session) {
+async function putRound(cfg, scopes, turn) {
   // 没有身份就不写。
   //
   // 只看 recordScope 非空是不够的：未装载时它回落到顶层
@@ -881,15 +1033,17 @@ async function putRound(cfg, scopes, turn, session) {
   // 卸下后照样继续写，于是「卸下」只是一句空话。
   // 与 recall 同一个判据：recall 早就靠 st.enabled 拦住了。
   if (!scopes.name) return []
-  const target = splitScope(String(scopes.recordScope || ''))
+  // 落点：配置里写的那一条优先，没写就用 role 的 land。
+  //
+  // 顺序不能反：配置是人明确写下的，land 是 role 的默认。两者都在时
+  // 以配置为准——否则「我明明配了 X，它却写进 Y」会变成没法解释的事。
+  const scope = await landingScope(cfg, scopes)
+  const target = splitScope(scope)
   if (!target.tree) return []
-  // 轮次部件必须有会话：服务端会拒，拒在这里省一次往返。
-  if (!session) return []
 
   const round = {
     branch: target.tree,
     path: target.path,
-    session: String(session),
     at: new Date().toISOString(),
     q: (turn && turn.q) || '',
     a: (turn && turn.a) || '',

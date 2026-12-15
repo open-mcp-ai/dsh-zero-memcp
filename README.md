@@ -111,6 +111,7 @@ profile 的 `cordis.patch.yml` 里加一行（`dsh plugin add` 装的是包，�
 | `endpoint` | `http://127.0.0.1:1729` | 服务地址（`http` 模式） |
 | `recall` / `recallLimit` / `recallTimeoutMs` | `true` / `3` / `300` | 每轮一次联想 |
 | `recordThinking` | `false` | 推理链也写一条（dsh 的 assistant 消息里有 `reasoning` 块） |
+| `role` | `''` | 调用时声明的收窄档案（`X-Memcp-Role`）；`/mem role <name>` 也能挂 |
 | `sessionTree` | `''` | 已废弃：日期与槽由服务端分，插件不再拼落点子树 |
 
 ### 两种传输
@@ -143,15 +144,22 @@ config:
 BlackEggAI/weft@main.record:record/2026-12-05/072/120821.994600-3060/
     q.md        这一轮的问
     a.md        这一轮的答
-    t/000.md    思维链第 0 片（有多片就 001…002…）
-    q.md.meta   出处（source / session / endpoint / at），不进索引
-└────── 凭证的落点（人格）─────┘└ 日期 ┘└槽┘└── 轮次 id ──┘
+    t/001.md    思维链第 1 片（有多片就 002…003…）
+    src.md      出处（谁写的），一轮一份，不进索引
+└────── 落点（role 的 --land）────┘└ 日期 ┘└槽┘└── 轮次 id ──┘
 ```
 
-**正文裸存**：一个字节的元数据都不写进正文。出处靠侧挂的
-`.meta`，时间靠路径。这是为了让 **git 的 blob 名（sha1）自然去重**：
+落点由 role 的 `--land proj@branch:tree` 声明，插件从服务端读回来
+（`/identity` 的 `land` 字段 / `whoami` 的 `Land:` 行），不自己配一份。
+
+优先级：persona 自己写的 `recordScope` > role 的 `land` > 顶层 `recordScope`。
+顶层那份是**部署**的默认（别的身份在用），从顶层回落过来的值不为空
+并不说明它对这个身份有意——所以它盖不住 role 说的落点。
+
+**正文裸存**：一个字节的元数据都不写进正文。出处靠同目录的 `src.md`，
+时间靠路径。这是为了让 **git 的 blob 名（sha1）自然去重**：
 同一段内容在不同会话里重现就是同一个 blob，而不是两份。
-一旦把 session / at 写进正文，它们就变成两个不同的 blob——去重当场失效。
+一旦把时刻写进正文，同一段内容就变成两个不同的 blob——去重当场失效。
 
 为什么一轮一次写：服务端的 `round` 动词收一整轮，时刻只取一次。
 早先是分开的几次 `put`，共用同一个 `--at`——否则各自取时间，一轮被
@@ -161,8 +169,8 @@ BlackEggAI/weft@main.record:record/2026-12-05/072/120821.994600-3060/
 
 ```jsonc
 // 一次往返
-{"cmd": "round <recordScope>/ --session <id>",
- "args": {"q": "问题", "a": "回答", "t": ["推理第 0 片", "第 1 片"]}}
+{"cmd": "put <落点>/ --branch <proj>@<branch> --at <RFC3339>",
+ "args": {"q.md": "问题", "a.md": "回答", "t/001.md": "推理第 1 片"}}
 ```
 
 片名（`q.md` / `a.md` / `t/NNN.md`）、日期、槽、轮次 id 全部由服务端定

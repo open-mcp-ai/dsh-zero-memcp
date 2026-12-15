@@ -372,12 +372,12 @@ assert.equal(
   `一问一答 = 一次 put、一张表：seen=${JSON.stringify(seen.map((s) => s.json?.params?.arguments))}`,
 )
 
-// 一轮就是一次调用：一个 --at、一个 --session，正文是整张 {片名: 正文} 表。
+// 一轮就是一次调用：一个 --at，正文是整张 {片名: 正文} 表。
 // 分 N 次写会带来 N 次往返和「写了 3 片中的 2 片」这种半成品状态。
 const one = puts[0].json.params.arguments
 assert.match(
   one.cmd,
-  /^put record\/ --branch A\/b@main\.record --session s-1 --at \S+$/,
+  /^put record\/ --branch A\/b@main\.record --at \S+$/,
   one.cmd,
 )
 assert.deepEqual(one.args, { 'q.md': '记住这件事', 'a.md': '记下了' })
@@ -493,3 +493,20 @@ console.log('ok — 未装载身份时不落盘')
 console.log('ok — 传输：stdio 子进程、写错的 mode 当场报错')
 
 server.close()
+
+// ── /mem role：列出可用的，挂错当场报 ─────────────────────────
+{
+  const cfg = {
+    enabled: true, endpoint: 'http://127.0.0.1:1', token: 'x',
+    identityName: 'probe', personas: {}, tokens: {}, recallScopes: [],
+  }
+  // 服务端不可达：名单读不到就是空数组，不猜——于是也不拦任何名字
+  // （拦的依据只能是服务端说的事实）。
+  const st = await runMemCommand(cfg, { rawInput: 'role', agent: { session: { id: 'r1' } } })
+  assert.match(st.text, /未挂载 role/)
+  assert.match(st.text, /可用 role：（没有/, st.text)
+
+  const off = await runMemCommand(cfg, { rawInput: 'role off', agent: { session: { id: 'r1' } } })
+  assert.match(off.text, /已卸下 role/)
+  console.log('ok — /mem role：列可用、挂错当场报')
+}
