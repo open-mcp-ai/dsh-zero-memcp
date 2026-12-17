@@ -57,10 +57,20 @@ const IDENTITY_LOOKUP =
   '被问到你是谁、做什么、有什么规则时，先用 mem 查自己的记录再答；' +
   '不确定就说不确定，不要编造。'
 
-/** 装载身份后要注入的那一行。名字与落点都写出来，模型才不用猜。 */
-export function identityLine(cfg, name) {
+/**
+ * 装载身份后要注入的那一行。名字与落点都写出来，模型才不用猜。
+ *
+ * 落点必须问过服务端再写：落点住在 role 的 --land 里，配置里常常是空的。
+ * 只读 sc.recordScope 会把「有落点」说成「尚未声明落点（不会自动记录）」——
+ * 模型照着这句话答，人以为记录坏了。实测（dsh web，2026-12-17）：身份行
+ * 写着不会自动记录，同一时刻 putRound 却写得进去。
+ *
+ * 与 putRound 共用 landingScope：显示的和实际写的必须是同一个判据。
+ */
+export async function identityLine(cfg, name) {
   const sc = scopesFor(cfg, name)
-  const where = sc.recordScope ? `落点 ${sc.recordScope}` : '尚未声明落点（不会自动记录）'
+  const scope = await landingScope(cfg, sc)
+  const where = scope ? `落点 ${scope}` : '尚未声明落点（不会自动记录）'
   return `当前身份：${name}（${where}）。${IDENTITY_LOOKUP}`
 }
 
@@ -849,7 +859,7 @@ export function apply(ctx, row = {}) {
             {
               id: randomUUID(),
               role: 'user',
-              content: [{ type: 'text', text: identityLine(cfg, st.identityName) }],
+              content: [{ type: 'text', text: await identityLine(cfg, st.identityName) }],
               source: {
                 kind: 'zero-memcp',
                 form: 'identity',

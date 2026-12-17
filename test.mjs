@@ -176,7 +176,7 @@ assert.match(renderRanges(bad), /⚠ 落点 A\/z@main\.record:record 不在可�
 assert.equal(credentialInfo('not-a-jwt'), null)
 
 // ── /mem 命令：开关与身份 ─────────────────────────────────
-import { runMemCommand, sessionState, turnsOf } from './index.mjs'
+import { runMemCommand, sessionState, turnsOf, identityLine } from './index.mjs'
 
 // 多轮会话要能拆成一回合一格，不是只取最后一轮。
 assert.deepEqual(
@@ -509,4 +509,34 @@ server.close()
   const off = await runMemCommand(cfg, { rawInput: 'role off', agent: { session: { id: 'r1' } } })
   assert.match(off.text, /已卸下 role/)
   console.log('ok — /mem role：列可用、挂错当场报')
+}
+
+// ── 身份行里的落点：配置没写就要问服务端 ────────────────────────────
+// 实测（dsh web，2026-12-17）：身份行写「尚未声明落点（不会自动记录）」，
+// 而同一时刻 putRound 用 role 的 --land 写得进去——显示的和实际做的
+// 不是同一个判据，模型照着那句话答，人以为记录坏了。
+{
+  const landSrv = createServer((req, res) => {
+    res.setHeader('content-type', 'application/json')
+    if (req.url === '/identity') {
+      res.end(JSON.stringify({ land: 'BlackEggAI/zero@chat:sessions', roles: ['zero-chat'], blocks: [], inject: false }))
+      return
+    }
+    res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: 'pong' }] } }))
+  })
+  await new Promise((r) => landSrv.listen(0, '127.0.0.1', r))
+  const ep = `http://127.0.0.1:${landSrv.address().port}`
+  const cfg = {
+    enabled: true, endpoint: ep, token: 'x', role: 'zero-chat',
+    identityName: 'zero-chat', personas: { 'zero-chat': {} }, tokens: {}, recallScopes: [],
+  }
+  const line = await identityLine(cfg, 'zero-chat')
+  assert.match(line, /落点 BlackEggAI\/zero@chat:sessions/, line)
+  assert.doesNotMatch(line, /尚未声明落点/, line)
+
+  // 配置里写了落点就听配置的：人明确写下的压过 role 的默认。
+  const own = await identityLine({ ...cfg, personas: { 'zero-chat': { recordScope: 'A/b@main:record' } } }, 'zero-chat')
+  assert.match(own, /落点 A\/b@main:record/, own)
+  landSrv.close()
+  console.log('ok — 身份行：落点问服务端，配置写下的优先')
 }
