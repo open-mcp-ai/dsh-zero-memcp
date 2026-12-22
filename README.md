@@ -16,7 +16,7 @@ pi 侧那个扩展有 5,600 行，因为它要**替宿主做宿主没做的事**
 | `ctx.commands.register` | 插件挂载时 | 注册斜杠命令 `/mem`（状态 / `load <name>` / `unload` / `sync`） | 不涉及网络，不会失败 |
 | `agent/pre-step` | 装载身份后的第一步 | 追加一条 `form: 'identity'` 的用户消息：**你现在是哪个身份**、落点在哪。换身份会重新注入 | 静默 |
 | `agent/pre-step` | 每一步模型请求前 | 拿这一步的问题做一次联想，命中就把地址追加成一条 `form: 'recall'` 的用户消息 | 静默——少一次联想不阻断会话 |
-| `agent/turn-stopping` | 一轮自然停下时 | 这一轮的问与答用一次 `round` 写进记录层（`recordThinking: true` 时连同推理链一起，各占一片） | 写失败只进调试日志，不打扰这一轮 |
+| `agent/turn-stopping` | 一轮自然停下时 | 这一轮的问与答用一次 `round` 写进记录层（`recordThinking: true` 时连同推理链一起，各占一片） | 写失败只进调试日志 + 水位 pending，不打扰这一轮 |
 
 用户取消的轮次不会经过 `turn-stopping`——这正是 pi 侧那段 `abortedTurn` 想
 表达的东西，在 dsh 里由 harness 给出。
@@ -99,8 +99,15 @@ profile 的 `cordis.patch.yml` 里加一行（`dsh plugin add` 装的是包，�
         identityName: weft
 ```
 
-**配置读的是 pi 侧同一个文件** `~/.zero-memcp.toml`：一台机器一份凭证、一份落点，
-两个运行时，不复制一遍。上面 `config` 里写了的键覆盖它——dsh 的开关不该去动 pi 的文件。
+**配置读的是 pi 侧同一批文件**（`configCandidates`，与 pi 扩展同构）：
+
+1. `ZERO_MEMCP_CONFIG` 设了 → 只读它那份，不合并
+2. 否则 `~/.zero-memcp.toml`，再叠 `cwd` 向上第一个 `.zero-memcp.toml`（项目那份赢）
+
+只有 TOML 一种格式，写坏了当场抛错（不静默回落默认值）。
+
+上面 `config` 里写了的键覆盖它们——dsh 的开关不该去动 pi 的文件。凭证与身份只写文件，
+别抄进 `cordis.patch.yml`。
 
 | 键 | 默认 | 含义 |
 | :-- | :-- | :-- |
@@ -179,5 +186,19 @@ BlackEggAI/weft@main.record:record/2026-12-05/072/120821.994600-3060/
 
 服务端是两阶段的（全量校验通过才落盘），所以不存在「写了 3 片中的
 2 片」——那种状态比什么都没写更危险，因为它看起来是成功的。
+
+## 水位：写失败的那一轮不会消失
+
+宿主持着已吊销的旧凭证，两轮问答被 401 拒了，此后没有任何机制会再提起
+它们——直到人工从会话日志里挖出原文补写。水位就是那个「再提起」：
+
+- 写成功才推进，键是**答的全文哈希**（dsh 的 `deriveMessages()` 会被
+  compaction 重写，轮次下标会漂，哈希不会）
+- 写失败的那一轮带着**它原本的时刻**进 pending，下一次 `turn-stopping`
+  或 `/mem sync` 先补队头，再写当前
+- 队头补不上就停：同一张凭证、同一条网络，挨个撞一遍只是把同一个错误
+  重复 N 次
+- 落盘在 `~/.zero-memcp/wm/dsh-<sid>.json`（与 pi 侧同一个目录，`dsh-`
+  前缀），进程重启也不重写；`ZERO_MEMCP_WM_DIR` 可改位置，测试用它
 
 调试：`DSH_ZERO_MEMCP_DEBUG=/tmp/zm.log`，写挂载、联想命中、落盘失败。

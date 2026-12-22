@@ -17,10 +17,10 @@
 //   - markCut 压缩：dsh 的 compaction 是要实现一个后端类，pi 那边默认也关着。
 //   - 唤醒（subscriptions/listen）：要自己开一条长连接 + 投递策略，v2。
 //   - 会话导入、doctor、人格双写：CLI 的活，不是 harness 的活。
-import { readFileSync, appendFileSync } from 'node:fs'
+import { readFileSync, appendFileSync, mkdirSync, writeFileSync, existsSync } from 'node:fs'
 import { createHash, randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { join, dirname, resolve as pathResolve } from 'node:path'
 import { parse as parseToml } from 'smol-toml'
 import {
   createTransport,
@@ -148,19 +148,57 @@ function dbg(tag, data = {}) {
   } catch {}
 }
 
+/** 从 cwd 向上找第一个项目级 .zero-memcp.toml。与 pi 侧同一个规则。 */
+export function findProjectToml(cwd = process.cwd()) {
+  let dir = pathResolve(cwd)
+  for (;;) {
+    const p = join(dir, '.zero-memcp.toml')
+    if (existsSync(p)) return p
+    const parent = dirname(dir)
+    if (parent === dir) return ''
+    dir = parent
+  }
+}
+
+/** 按优先级从低到高返回要读的配置文件（与 pi 侧 configCandidates 同构）。 */
+export function configCandidates(cwd = process.cwd(), env = process.env) {
+  // 显式指定就只读它一个，不合并——写了 ZERO_MEMCP_CONFIG 就是要「就是这份」。
+  if (env.ZERO_MEMCP_CONFIG) return [env.ZERO_MEMCP_CONFIG]
+  const out = []
+  const home = join(homedir(), '.zero-memcp.toml')
+  if (existsSync(home)) out.push(home)
+  const proj = findProjectToml(cwd)
+  if (proj && proj !== home) out.push(proj)
+  return out
+}
+
 /**
- * 配置 = 默认值 ← ~/.zero-memcp.toml ← profile 里这一行的 config。
+ * 配置 = 默认值 ← ~/.zero-memcp.toml ← <cwd 向上第一个 .zero-memcp.toml
+ *        ← profile 里这一行的 config。
  *
- * 读的是 pi 侧同一个文件：一台机器一份凭证、一份落点，两个运行时。profile 的
- * config 覆盖它，因为 dsh 的那一行本来就在 yaml 里，改它不该去动 pi 的文件。
+ * 读的是 pi 侧同一批文件：一台机器一份凭证、一份落点，两个运行时。profile 的
+ * config 覆盖它们，因为 dsh 的那一行本来就在 yaml 里，改它不该去动 pi 的文件。
  */
-export function resolveConfig(row = {}, env = process.env) {
-  const file = env.ZERO_MEMCP_CONFIG || join(homedir(), '.zero-memcp.toml')
+export function resolveConfig(row = {}, env = process.env, cwd = process.cwd()) {
   let base = {}
-  try {
-    base = parseToml(readFileSync(file, 'utf8'))
-  } catch (err) {
-    dbg('config_file_missing', { file, err: String(err && err.message) })
+  for (const file of configCandidates(cwd, env)) {
+    let raw
+    try {
+      raw = readFileSync(file, 'utf8')
+    } catch {
+      continue // 没有这份文件是常态（项目层常常没有），不是错。
+    }
+    // 解析失败必须抛出去，不能吞掉回落到默认值。
+    //
+    // 吞掉的后果实测过（2026-12-18）：ZERO_MEMCP_CONFIG 指的文件格式不对，
+    // 解析失败就静默用默认值，于是 endpoint 变成 127.0.0.1、连不上，
+    // 表现是「配置怎么配都不生效」，而日志里一个字都没有。
+    // 错的是文件，就该让写文件的人看见。
+    try {
+      Object.assign(base, parseToml(raw))
+    } catch (err) {
+      throw new Error(`${file}: ${err.message}`)
+    }
   }
   const cfg = { ...DEFAULTS, ...pick(base), ...pick(row) }
   cfg.personas = { ...(base.personas || {}), ...(row.personas || {}) }
@@ -450,21 +488,67 @@ const SESSIONS = new Map()
 export function sessionState(cfg, sid) {
   let st = SESSIONS.get(sid)
   if (!st) {
-    st = { enabled: cfg.enabled, identityName: cfg.identityName || '' }
+    st = { sid, enabled: cfg.enabled, identityName: cfg.identityName || '' }
     SESSIONS.set(sid, st)
   }
   return st
 }
 
+// ── 水位：这个会话写到哪了 ──────────────────────────────────────────
+//
+// 落盘失败原本是静默的：put 被拒（401 / 落点没配 / 网络）只走 catch，那一轮
+// 既不在库里、也没有任何地方记得它没写进去。实测 2026-12-17：宿主 dsh 持着
+// 已吊销的旧凭证，两轮问答被 401 拒了，此后没有任何机制会再提起它们——
+// 直到人工从 session.v4.jsonl.zstd 里把原文挖出来补写。
+//
+// 水位把「写到哪了」落盘：成功才推进，失败的那一轮带着**它原本的时刻**进
+// pending 队列；下一次 turn-stopping（或 /mem sync）先补 pending，再写当前。
+//
+// 存的是「答的全文哈希集合」而不是 pi 侧那种轮次下标：dsh 的
+// deriveMessages() 会被 compaction 重写，下标会漂；哈希不会。
+//
+// 与 pi 侧同一个目录，文件名带 dsh- 前缀：两个运行时的会话 id 各成一套，
+// 但没必要赌它们永远不撞。
+// 每次调用时读环境变量，不在模块加载时定死：测试要能把水位指到临时目录，
+// 而模块加载早于测试里的赋值——定死会让测试读写这台机器真实的水位文件。
+function wmDir() {
+  return process.env.ZERO_MEMCP_WM_DIR || join(homedir(), '.zero-memcp', 'wm')
+}
+
+function wmFile(sid) {
+  return join(wmDir(), `dsh-${String(sid || 'oneshot').replace(/[^a-zA-Z0-9._-]/g, '_')}.json`)
+}
+
+/** 读水位。没有文件就是空的——「还没记过」与「记过但一条没写」是一回事。 */
+function loadWatermark(sid) {
+  try {
+    const d = JSON.parse(readFileSync(wmFile(sid), 'utf8'))
+    return {
+      keys: Array.isArray(d.keys) ? d.keys : [],
+      pending: Array.isArray(d.pending) ? d.pending : [],
+    }
+  } catch {
+    return { keys: [], pending: [] }
+  }
+}
+
+/** 记水位。只在写成功/失败之后调用；失败时 keys 不动、pending 多一条。 */
+function saveWatermark(sid, wm) {
+  try {
+    mkdirSync(wmDir(), { recursive: true })
+    writeFileSync(wmFile(sid), JSON.stringify({ keys: wm.keys, pending: wm.pending, at: Date.now() }))
+  } catch {}
+}
+
 /** 一个会话写过的正文哈希。sync 靠它跳过已经落过盘的轮次。 */
 export function writtenOf(st) {
-  if (!st.written) st.written = new Set()
+  if (!st.written) st.written = new Set(st.sid ? loadWatermark(st.sid).keys : [])
   return st.written
 }
 
 /** 登记一个会话的开关。身份置空串而不是删键：删了会回落成默认身份。 */
 export function setSessionState(sid, enabled, identityName) {
-  const st = SESSIONS.get(sid) || {}
+  const st = SESSIONS.get(sid) || { sid }
   st.enabled = enabled
   const name = identityName || ''
   // 换了身份（或卸下）就清掉「已宣告」标记，让下一次 pre-step 重新注入一行。
@@ -782,20 +866,22 @@ ${renderRanges(rangeReport(cfg, st.identityName, land))}`
     } catch (err) {
       return { kind: 'error', text: `读会话失败：${err && err.message}` }
     }
-    const seen = writtenOf(st)
-    let n = 0
-    for (const t of turnsOf(msgs)) {
-      if (!t.a) continue
-      const key = createHash('sha256').update(String(t.a)).digest('hex')
-      if (seen.has(key)) continue
-      try {
-        await putRound(cfg, sc, { ...t, thought: cfg.recordThinking ? t.thought : '' })
-      } catch (err) {
-        // 不完整比「已同步」更重要：水位没到顶意味着下一次还要补。
-        return { kind: 'error', text: `同步未完整落盘：已写 ${n} 条，还有内容没写进去（${err && err.message}）。` }
+    // 先把欠的补上，再扫会话里没写过的轮次。两条都走 recordTurn——
+    // 「写成功才记水位、失败入 pending」只有一处实现。
+    const drained = await drainPending(cfg, sc, st)
+    let n = drained.written
+    let failure = drained.error
+    if (!failure) {
+      for (const t of turnsOf(msgs)) {
+        if (!t.a) continue
+        const r = await recordTurn(cfg, sc, st, { ...t, thought: cfg.recordThinking ? t.thought : '' })
+        if (r.written) n++
+        if (r.error) { failure = r.error; break }
       }
-      seen.add(key)
-      n++
+    }
+    if (failure) {
+      // 不完整比「已同步」更重要：水位没到顶意味着下一次还要补。
+      return { kind: 'error', text: `同步未完整落盘：已写 ${n} 条，还有内容没写进去（${failure && failure.message}）。` }
     }
     return { kind: 'success', text: n > 0 ? `已同步 ${n} 条问答到 mem` : '已是最新，无新内容需要同步' }
   }
@@ -986,35 +1072,96 @@ export function apply(ctx, row = {}) {
             return
           }
           if (!t.a) return
-          // 正文就是原文，一个字节的包装都不加。
-          // 问与答是两个文件（q.md / a.md），不再拼成一篇靠解析 markdown 取回。
-          const text = String(t.a)
-          // 去重键是全文哈希，不是前缀：同一个问句配不同的答（追问很常见）
-          // 前缀相同，用前缀判重会让第二轮永远进不了库。
-          const key = createHash('sha256').update(text).digest('hex')
-          const seen = writtenOf(st)
-          if (seen.has(key)) return
-          seen.add(key)
-          if (seen.size > 64) seen.delete(seen.values().next().value)
-          // 必须 await，不能 fire-and-forget。
-          //
-          // headless（`dsh --profile headless "…"`）答完一轮就退进程，一个没人等
-          // 的 fetch 当场被砍掉——实测：日志里记了 put，记忆库里一条都没有，而
-          // 任何地方都不报错。turn-stopping 本来就是「这一轮关闭前」的检查点，
-          // 等它写完正是它的语义。
-          //
-          // 但绝不抛：抛出去会让这一轮失败，而落盘失败不该是对话失败。
-          try {
-            await putRound(cfg, sc, { q: t.q, a: t.a, thought: cfg.recordThinking ? t.thought : '' })
-          } catch (err) {
-            dbg('put_failed', { err: String(err && err.message) })
-          }
+          // 一问一答只走一条路：先补历史欠的那几轮，再写这一轮。
+          // 两条路分开写的话，「哪个先」「失败了算谁的」会各说各话。
+          await drainPending(cfg, sc, st)
+          await recordTurn(cfg, sc, st, {
+            q: t.q,
+            a: t.a,
+            thought: cfg.recordThinking ? t.thought : '',
+          })
         }),
       'zero-memcp.record',
     )
   }
 }
 
+
+/**
+ * 写一轮，并把水位推进。
+ *
+ * 成功：哈希进 keys、同哈希的 pending 条目出队（补的就是它）。
+ * 失败：这一轮带着**它原本的时刻**进 pending，水位不动——下次再补。
+ * 绝不抛：落盘失败不该让对话失败（turn-stopping 里抛出去这一轮就断了）。
+ *
+ * @returns {{written: boolean, error?: Error}}
+ */
+async function recordTurn(cfg, sc, st, turn) {
+  const sid = st.sid || 'oneshot'
+  const text = String(turn.a || '')
+  if (!text) return { written: false }
+  // 去重键是全文哈希，不是前缀：同一个问句配不同的答（追问很常见）
+  // 前缀相同，用前缀判重会让第二轮永远进不了库。
+  const key = createHash('sha256').update(text).digest('hex')
+  const seen = writtenOf(st)
+  if (seen.has(key)) return { written: false }
+
+  const wm = loadWatermark(sid)
+  const at = turn.at || new Date().toISOString()
+  try {
+    // 必须 await，不能 fire-and-forget。
+    //
+    // headless（`dsh --profile headless "…"`）答完一轮就退进程，一个没人等
+    // 的 fetch 当场被砍掉——实测：日志里记了 put，记忆库里一条都没有，而
+    // 任何地方都不报错。turn-stopping 本来就是「这一轮关闭前」的检查点，
+    // 等它写完正是它的语义。
+    await putRound(cfg, sc, { q: turn.q || '', a: text, thought: turn.thought || '', at })
+  } catch (err) {
+    dbg('put_failed', { err: String(err && err.message) })
+    // 入队等补。带 at：补写要用这一轮本来发生的时刻，不是补写的现在——
+    // 否则一次断网之后，历史记忆全被标成今天。
+    const q = wm.pending.filter((x) => x && x.key !== key)
+    q.push({ key, at, q: turn.q || '', a: text, thought: turn.thought || '' })
+    saveWatermark(sid, { keys: wm.keys, pending: q.slice(-32) })
+    return { written: false, error: err }
+  }
+  seen.add(key)
+  if (seen.size > 64) seen.delete(seen.values().next().value)
+  saveWatermark(sid, {
+    keys: [...seen],
+    pending: wm.pending.filter((x) => x && x.key !== key),
+  })
+  return { written: true }
+}
+
+/**
+ * 补写欠下的轮次，队头优先。
+ *
+ * 第一次失败就停：后面的也写不进去（同一张凭证、同一条网络），
+ * 挨个撞一遍只是把同一个错误重复 N 次。
+ *
+ * @returns {{written: number, error?: Error}}
+ */
+async function drainPending(cfg, sc, st) {
+  const sid = st.sid || 'oneshot'
+  let n = 0
+  for (;;) {
+    const wm = loadWatermark(sid)
+    const head = wm.pending[0]
+    if (!head) return { written: n }
+    const r = await recordTurn(cfg, sc, st, head)
+    if (r.error) return { written: n, error: r.error }
+    // 已写过（哈希在 keys 里）也算出队：recordTurn 不会替我们删它。
+    if (!r.written) {
+      const rest = loadWatermark(sid)
+      saveWatermark(sid, {
+        keys: rest.keys,
+        pending: rest.pending.filter((x) => x && x.key !== head.key),
+      })
+    }
+    n += r.written ? 1 : 0
+  }
+}
 
 /**
  * 一轮 = 一次 put，整张 {片名: 正文} 表。
@@ -1054,7 +1201,8 @@ async function putRound(cfg, scopes, turn) {
   const round = {
     branch: target.tree,
     path: target.path,
-    at: new Date().toISOString(),
+    // 补写欠下的那一轮要用它原本的时刻，不是补写的现在。
+    at: (turn && turn.at) || new Date().toISOString(),
     q: (turn && turn.q) || '',
     a: (turn && turn.a) || '',
     thought: (turn && turn.thought) || '',

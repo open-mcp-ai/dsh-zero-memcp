@@ -1,7 +1,7 @@
 // 没有框架，没有夹具：跑 `node test.mjs`，第一个断言挂掉就是失败。
 // 覆盖的是「会悄悄错」的那几段：配置合并、落点选择、这一轮的问与答。
 import assert from 'node:assert/strict'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { resolveConfig, scopesFor, turnText, renderHits, apply } from './index.mjs'
@@ -31,6 +31,10 @@ writeFileSync(
   ].join('\n'),
   'utf8',
 )
+// 水位也要落到临时目录：不然测试会往这台机器真实的 ~/.zero-memcp/wm 里写，
+// 而下一个用同一个 sid 的真会话就会跳过一整轮。
+process.env.ZERO_MEMCP_WM_DIR = join(dir, 'wm')
+
 const env = { ZERO_MEMCP_CONFIG: file }
 // apply() 自己读 process.env：设上，测试才不依赖这台机器上真实的
 // ~/.zero-memcp.toml（那会把真凭证发给假服务端）。
@@ -233,6 +237,7 @@ import { createServer } from 'node:http'
 import { callMem, recall } from './index.mjs'
 
 const seen = []
+let failPuts = false
 const server = createServer((req, res) => {
   let body = ''
   req.on('data', (d) => (body += d))
@@ -246,6 +251,11 @@ const server = createServer((req, res) => {
     }
     if (json?.params?.arguments?.cmd === 'boom') {
       res.end(JSON.stringify({ jsonrpc: '2.0', id: json.id, error: { message: '地址不存在' } }))
+      return
+    }
+    // 落盘被拒：模拟凭证被吊销（401）那一次。开关在下面水位那一组里拨。
+    if (failPuts && json?.params?.arguments?.cmd?.startsWith('put ')) {
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: json.id, error: { message: 'credential has been revoked' } }))
       return
     }
     res.end(JSON.stringify({ jsonrpc: '2.0', id: json.id, result: { content: [{ type: 'text', text: 'pong' }] } }))
@@ -492,7 +502,7 @@ console.log('ok — 未装载身份时不落盘')
 }
 console.log('ok — 传输：stdio 子进程、写错的 mode 当场报错')
 
-server.close()
+// 假服务端要活到文件末尾：后面几组也要对它说话。
 
 // ── /mem role：列出可用的，挂错当场报 ─────────────────────────
 {
@@ -540,3 +550,109 @@ server.close()
   landSrv.close()
   console.log('ok — 身份行：落点问服务端，配置写下的优先')
 }
+
+
+// ── 水位：落盘失败的那一轮要能补回来 ────────────────────────────────
+// 实测 2026-12-17：宿主 dsh 持着已吊销的旧凭证，两轮问答被 401 拒了，
+// 此后没有任何机制会再提起它们——直到人工从会话日志里把原文挖出来补写。
+// 水位就是那个「再提起」：失败入队，下一次落盘先补队。
+{
+  const wmDir = process.env.ZERO_MEMCP_WM_DIR
+  const sid = 's-wm'
+  const rec2 = fakeCtx()
+  apply(rec2, { enabled: true, endpoint, identityName: 'weft' })
+  const stop2 = rec2.reg.listeners.find(([e]) => e === 'agent/turn-stopping')[1]
+  const mkAgent = (q, a) => ({
+    session: {
+      id: sid,
+      deriveMessages: () => [
+        { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: q }] },
+        { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: a }] },
+      ],
+    },
+  })
+
+  // ① 服务端拒收 → 这一轮进 pending，水位文件里有它。
+  failPuts = true
+  seen.length = 0
+  await stop2({ agent: mkAgent('会失败的一轮', '这条没能写进去') })
+  const wm1 = JSON.parse(readFileSync(join(wmDir, `dsh-${sid}.json`), 'utf8'))
+  assert.equal(wm1.pending.length, 1, `失败要入队：${JSON.stringify(wm1)}`)
+  assert.equal(wm1.pending[0].a, '这条没能写进去')
+  assert.deepEqual(wm1.keys, [], '失败不推进水位')
+  assert.match(wm1.pending[0].at, /^\d{4}-\d{2}-\d{2}T/, '补写要用它原本的时刻')
+  const failedAt = wm1.pending[0].at
+
+  // ② 服务端恢复 → 下一轮 turn-stopping 先补欠的那条，再写当前这条。
+  failPuts = false
+  seen.length = 0
+  await stop2({ agent: mkAgent('恢复后的新一轮', '这条是新的') })
+  const puts2 = seen.filter((s) => s.json?.params?.arguments?.cmd?.startsWith('put '))
+  assert.equal(puts2.length, 2, `先补后写共两次 put：${JSON.stringify(puts2.map((p) => p.json.params.arguments.args))}`)
+  const bodies = puts2.map((p) => p.json.params.arguments.args['a.md'])
+  assert.deepEqual(bodies, ['这条没能写进去', '这条是新的'], '补的是欠的那条，顺序队头优先')
+  assert.ok(
+    puts2[0].json.params.arguments.cmd.includes(failedAt),
+    `补写要用原本的时刻而不是现在：${puts2[0].json.params.arguments.cmd}`,
+  )
+
+  // ③ 队列清空，水位记下两条；同样的内容再来一次不重写。
+  const wm2 = JSON.parse(readFileSync(join(wmDir, `dsh-${sid}.json`), 'utf8'))
+  assert.equal(wm2.pending.length, 0, `补完要出队：${JSON.stringify(wm2)}`)
+  assert.equal(wm2.keys.length, 2, `两条都进了水位：${JSON.stringify(wm2)}`)
+  seen.length = 0
+  await stop2({ agent: mkAgent('恢复后的新一轮', '这条是新的') })
+  assert.equal(seen.filter((s) => s.json?.params?.arguments?.cmd?.startsWith('put ')).length, 0, '已写过的不重写')
+
+  // ④ 水位落在盘上：进程重启（内存集合空了）也不重复写。
+  const rec3 = fakeCtx()
+  apply(rec3, { enabled: true, endpoint, identityName: 'weft' })
+  const stop3 = rec3.reg.listeners.find(([e]) => e === 'agent/turn-stopping')[1]
+  seen.length = 0
+  await stop3({ agent: mkAgent('恢复后的新一轮', '这条是新的') })
+  assert.equal(seen.filter((s) => s.json?.params?.arguments?.cmd?.startsWith('put ')).length, 0, '重启后靠盘上的水位去重')
+  console.log('ok — 水位：失败入队、下一轮先补、补完出队、重启不重写')
+}
+
+// ── 配置的位置：默认走到哪儿都认那两层 ────────────────────── 
+// 容器里的 dsh 不该把凭证拄在 cordis.patch.yml 里：它应该跟 pi 一样，
+// 认 ~/.zero-memcp.toml，再加上 cwd 向上那个项目的 .zero-memcp.toml。
+{
+  const { writeFileSync: wf, mkdirSync: mk } = await import('node:fs')
+  const root = mkdtempSync(join(tmpdir(), 'dsh-zero-memcp-cfg-'))
+  const sub = join(root, 'a', 'b')
+  mk(sub, { recursive: true })
+  // home 层：用一个假的 HOME，不碰这台机器真实配置。
+  wf(join(root, '.zero-memcp-home.toml'), 'endpoint = "http://home:1729"\nidentityName = "homeid"\n', 'utf8')
+  wf(join(root, 'a', '.zero-memcp.toml'), 'endpoint = "http://proj:1729"\n', 'utf8')
+  const envNoHome = { ZERO_MEMCP_CONFIG: join(root, '.zero-memcp-home.toml') }
+  const fromEnv = resolveConfig({}, envNoHome, sub)
+  assert.equal(fromEnv.endpoint, 'http://home:1729', '显式指定就读它一个')
+  // env 不指的时候：home（假 HOME）+ cwd 向上的项目文件，项目那份赢。
+  // os.homedir() 在 Windows 看 USERPROFILE、POSIX 看 HOME：两个都换。
+  const realHome = process.env.HOME
+  const realProfile = process.env.USERPROFILE
+  process.env.HOME = root
+  process.env.USERPROFILE = root
+  try {
+    wf(join(root, '.zero-memcp.toml'), 'endpoint = "http://home:1729"\nidentityName = "homeid"\n', 'utf8')
+    const walk = resolveConfig({}, {}, sub)
+    assert.equal(walk.endpoint, 'http://proj:1729', 'cwd 向上找到的项目文件盖过 home')
+    assert.equal(walk.identityName, 'homeid', '项目没写的键从 home 来')
+  } finally {
+    if (realHome === undefined) delete process.env.HOME
+    else process.env.HOME = realHome
+    if (realProfile === undefined) delete process.env.USERPROFILE
+    else process.env.USERPROFILE = realProfile
+  }
+  // 写坏了的配置文件不能说「没配」：必须当场报，不然表现是「我配的全没生效」。
+  wf(join(root, 'bad.toml'), 'endpoint = [unclosed', 'utf8')
+  assert.throws(
+    () => resolveConfig({}, { ZERO_MEMCP_CONFIG: join(root, 'bad.toml') }, sub),
+    /bad\.toml/,
+    '写坏的配置当场报，不静默回落',
+  )
+  console.log('ok — 配置位置：home + cwd 向上、显式指定只读它一个、写坏了当场报')
+}
+
+server.close()

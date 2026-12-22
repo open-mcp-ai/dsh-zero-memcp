@@ -1,6 +1,6 @@
 {
   "name": "dsh-zero-memcp",
-  "version": "0.1.2",
+  "version": "0.1.5",
   "description": "DeepSeek Harness plugin: zero-memcp identity, recall, and turn recording, plus one mem tool.",
   "license": "MIT",
   "type": "module",
